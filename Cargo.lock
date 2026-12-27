@@ -11,6 +11,19 @@ name = "adapter-p2p"
 version = "0.1.0"
 
 [[package]]
+name = "adapter-signer"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "domain",
+ "ed25519-dalek",
+ "getrandom",
+ "hex",
+ "ports",
+ "zeroize",
+]
+
+[[package]]
 name = "adapter-store"
 version = "0.1.0"
 dependencies = [

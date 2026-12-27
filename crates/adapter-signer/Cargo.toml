@@ -1,0 +1,13 @@
+[package]
+name = "adapter-signer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+domain = { path = "../domain" }
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+getrandom = "0.2"
+hex = "0.4"
+ports = { path = "../ports" }
+zeroize = "1"
