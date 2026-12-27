@@ -1,14 +1,15 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+mod behaviour;
+pub mod codec;
+pub mod config;
+pub mod dht;
+pub mod node;
+pub mod transfer;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
-}
+pub use config::{P2pConfig, P2pLimits, P2pTimeouts, RetryPolicy};
+pub use node::{
+    GovernanceReadSource, InMemoryGovernanceSource, InboundGovernanceMessage, Libp2pNode,
+};
+pub use transfer::{
+    InMemoryObjectSource, ObjectChunk, ObjectManifest, ObjectReadSource, ObjectStaging,
+    validate_object_manifest,
+};

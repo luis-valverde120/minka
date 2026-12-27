@@ -1,0 +1,1229 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use adapter_p2p::codec::{GovernanceRequest, ObjectResponse, decode_framed, encode_framed};
+use adapter_p2p::dht::{
+    DhtProviderEntry, DhtProviderRecordSet, decode_and_validate_dht_record,
+    encode_provider_record_set,
+};
+use adapter_p2p::{
+    InMemoryGovernanceSource, InMemoryObjectSource, InboundGovernanceMessage, Libp2pNode,
+    ObjectChunk, ObjectManifest, ObjectReadSource, ObjectStaging, P2pConfig, P2pLimits,
+    P2pTimeouts, RetryPolicy, validate_object_manifest,
+};
+use adapter_signer::Ed25519KeySigner;
+use adapter_store::{CommitFaultPoint, FsStore};
+use application::{PolicyService, SyncService};
+use async_trait::async_trait;
+use domain::identity::{CouncilMember, Role};
+use domain::policy::{PolicyPayload, QuorumRule, SignedPolicyDocument};
+use domain::refs_and_proposals::{Proposal, ProposalVote, RefUpdatePayload, SignedRefUpdate};
+use domain::repo_identity::RepoIdentityDoc;
+use ports::{KeySigner, P2pTransport, PeerDiscovery, PolicyStore, PortError, RepoStore, TransportProfile};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone)]
+struct SharedFsStore(Arc<FsStore>);
+
+#[async_trait]
+impl RepoStore for SharedFsStore {
+    async fn init_repo_atomic(
+        &self,
+        repo_id: &str,
+        identity_doc: &RepoIdentityDoc,
+        genesis_policy: &SignedPolicyDocument,
+    ) -> Result<(), PortError> {
+        self.0
+            .init_repo_atomic(repo_id, identity_doc, genesis_policy)
+            .await
+    }
+
+    async fn save_repo_identity(
+        &self,
+        repo_id: &str,
+        identity_doc: &RepoIdentityDoc,
+    ) -> Result<(), PortError> {
+        self.0.save_repo_identity(repo_id, identity_doc).await
+    }
+
+    async fn get_repo_identity(&self, repo_id: &str) -> Result<Option<RepoIdentityDoc>, PortError> {
+        self.0.get_repo_identity(repo_id).await
+    }
+
+    async fn save_ref_update(&self, update: &SignedRefUpdate) -> Result<(), PortError> {
+        self.0.save_ref_update(update).await
+    }
+
+    async fn get_ref_tip(&self, repo_id: &str, ref_name: &str) -> Result<Option<String>, PortError> {
+        self.0.get_ref_tip(repo_id, ref_name).await
+    }
+
+    async fn list_refs(&self, repo_id: &str) -> Result<Vec<(String, String)>, PortError> {
+        self.0.list_refs(repo_id).await
+    }
+
+    async fn save_proposal(&self, proposal: &Proposal) -> Result<(), PortError> {
+        self.0.save_proposal(proposal).await
+    }
+
+    async fn get_proposal(
+        &self,
+        repo_id: &str,
+        proposal_id: &str,
+    ) -> Result<Option<Proposal>, PortError> {
+        self.0.get_proposal(repo_id, proposal_id).await
+    }
+
+    async fn list_proposals(&self, repo_id: &str) -> Result<Vec<Proposal>, PortError> {
+        self.0.list_proposals(repo_id).await
+    }
+
+    async fn save_proposal_vote(&self, vote: &ProposalVote) -> Result<(), PortError> {
+        self.0.save_proposal_vote(vote).await
+    }
+
+    async fn list_proposal_votes(
+        &self,
+        repo_id: &str,
+        proposal_id: &str,
+    ) -> Result<Vec<ProposalVote>, PortError> {
+        self.0.list_proposal_votes(repo_id, proposal_id).await
+    }
+
+    async fn record_vote_and_apply_ref_atomic(
+        &self,
+        expected_policy_hash: &str,
+        vote: &ProposalVote,
+        ref_update: Option<&SignedRefUpdate>,
+    ) -> Result<(), PortError> {
+        self.0
+            .record_vote_and_apply_ref_atomic(expected_policy_hash, vote, ref_update)
+            .await
+    }
+
+    async fn apply_sync_batch_atomic(
+        &self,
+        repo_id: &str,
+        expected_local_policy_hash: Option<&str>,
+        new_policies: &[SignedPolicyDocument],
+        ref_updates: &[SignedRefUpdate],
+    ) -> Result<(), PortError> {
+        self.0
+            .apply_sync_batch_atomic(repo_id, expected_local_policy_hash, new_policies, ref_updates)
+            .await
+    }
+}
+
+#[async_trait]
+impl PolicyStore for SharedFsStore {
+    async fn save_policy(&self, policy: &SignedPolicyDocument) -> Result<(), PortError> {
+        self.0.save_policy(policy).await
+    }
+
+    async fn get_policy(
+        &self,
+        repo_id: &str,
+        version: u64,
+    ) -> Result<Option<SignedPolicyDocument>, PortError> {
+        self.0.get_policy(repo_id, version).await
+    }
+
+    async fn get_latest_policy(
+        &self,
+        repo_id: &str,
+    ) -> Result<Option<SignedPolicyDocument>, PortError> {
+        self.0.get_latest_policy(repo_id).await
+    }
+
+    async fn list_policies(&self, repo_id: &str) -> Result<Vec<SignedPolicyDocument>, PortError> {
+        self.0.list_policies(repo_id).await
+    }
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let mut nonce = [0u8; 6];
+    let _ = getrandom::getrandom(&mut nonce);
+    std::env::temp_dir().join(format!("p2p-git-adapter-test-{label}-{}", hex::encode(nonce)))
+}
+
+fn fast_config() -> P2pConfig {
+    P2pConfig {
+        limits: P2pLimits {
+            max_chunk_bytes: 1024,
+            max_object_frame_bytes: 16 * 1024,
+            max_in_flight_chunks: 2,
+            ..P2pLimits::default()
+        },
+        timeouts: P2pTimeouts {
+            dial_timeout: Duration::from_secs(2),
+            request_response_timeout: Duration::from_millis(400),
+            dht_query_timeout: Duration::from_secs(2),
+            idle_connection_timeout: Duration::from_secs(15),
+            sync_budget: Duration::from_secs(5),
+        },
+        retry: RetryPolicy {
+            max_attempts: 3,
+            base_backoff: Duration::from_millis(20),
+            max_backoff: Duration::from_millis(80),
+            jitter_max: Duration::from_millis(15),
+        },
+        ..P2pConfig::default()
+    }
+}
+
+async fn connect_pair(a: &Libp2pNode, b: &Libp2pNode) {
+    let b_addrs = b.listen_addrs().await.expect("b listen addrs");
+    let b_addr = b_addrs.first().expect("b has listen addr");
+    a.add_peer_address(b.local_peer_id(), b_addr)
+        .await
+        .expect("a add b addr");
+    let a_addrs = a.listen_addrs().await.expect("a listen addrs");
+    let a_addr = a_addrs.first().expect("a has listen addr");
+    b.add_peer_address(a.local_peer_id(), a_addr)
+        .await
+        .expect("b add a addr");
+    a.dial_addr(b_addr).await.expect("dial b");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let a_peers = a.connected_peers().await.expect("a peers");
+        let b_peers = b.connected_peers().await.expect("b peers");
+        if a_peers.iter().any(|p| p == b.local_peer_id())
+            && b_peers.iter().any(|p| p == a.local_peer_id())
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("nodes failed to connect in time");
+}
+
+async fn make_signed_genesis_and_v2(
+    signer: &Ed25519KeySigner,
+) -> (
+    String,
+    RepoIdentityDoc,
+    SignedPolicyDocument,
+    SignedPolicyDocument,
+    SignedRefUpdate,
+) {
+    let pk = signer.public_key().await.expect("pk");
+    let council = vec![CouncilMember {
+        public_key: pk.clone(),
+        role: Role::Owner,
+    }];
+    let mut protected_branches = BTreeMap::new();
+    protected_branches.insert(
+        "refs/heads/main".to_string(),
+        QuorumRule {
+            min_approvals: 1,
+            allowed_roles: vec![Role::Owner],
+        },
+    );
+    let policy_change_rule = QuorumRule {
+        min_approvals: 1,
+        allowed_roles: vec![Role::Owner],
+    };
+
+    let provisional_v1 = PolicyPayload {
+        version: 1,
+        repo_id: "00".repeat(32),
+        prev_policy_hash: None,
+        council: council.clone(),
+        protected_branches: protected_branches.clone(),
+        policy_change_rule: policy_change_rule.clone(),
+    };
+    let genesis_policy_hash = provisional_v1.genesis_config_hash().expect("genesis hash");
+
+    let identity_doc = RepoIdentityDoc {
+        schema_version: 1,
+        created_at_unix: 1_700_000_000,
+        nonce_hex: "aa".repeat(16),
+        initial_council: council.clone(),
+        genesis_policy_hash,
+        alias_hint: Some("test-repo".into()),
+    };
+    let repo_id = identity_doc.compute_repo_id().expect("repo_id");
+
+    let v1_payload = PolicyPayload {
+        version: 1,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: None,
+        council: council.clone(),
+        protected_branches: protected_branches.clone(),
+        policy_change_rule: policy_change_rule.clone(),
+    };
+    let v1_sig = signer
+        .sign_canonical(&v1_payload.canonical_bytes().expect("v1 bytes"))
+        .await
+        .expect("v1 sig");
+    let v1 = SignedPolicyDocument {
+        payload: v1_payload,
+        signatures: vec![v1_sig],
+    };
+
+    let v2_payload = PolicyPayload {
+        version: 2,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: Some(v1.policy_hash().expect("v1 hash")),
+        council,
+        protected_branches,
+        policy_change_rule,
+    };
+    let v2_sig = signer
+        .sign_canonical(&v2_payload.canonical_bytes().expect("v2 bytes"))
+        .await
+        .expect("v2 sig");
+    let v2 = SignedPolicyDocument {
+        payload: v2_payload,
+        signatures: vec![v2_sig],
+    };
+
+    let ref_payload = RefUpdatePayload {
+        repo_id: repo_id.clone(),
+        ref_name: "refs/heads/main".into(),
+        expected_previous_commit: None,
+        new_commit: "11".repeat(20),
+        policy_version: 2,
+    };
+    let ref_sig = signer
+        .sign_canonical(&ref_payload.canonical_bytes().expect("ref bytes"))
+        .await
+        .expect("ref sig");
+    let ref_update = SignedRefUpdate {
+        payload: ref_payload,
+        approvals: vec![ref_sig],
+    };
+
+    (repo_id, identity_doc, v1, v2, ref_update)
+}
+
+#[tokio::test]
+async fn dht_missing_stale_poisoned_and_tor_profile_isolation() {
+    let repo_id = "ab".repeat(32);
+    let gov_a = Arc::new(InMemoryGovernanceSource::new());
+    let obj_a = Arc::new(InMemoryObjectSource::new());
+    let gov_b = Arc::new(InMemoryGovernanceSource::new());
+    let obj_b = Arc::new(InMemoryObjectSource::new());
+
+    let (node_a, _rx_a) = Libp2pNode::start("/ip4/127.0.0.1/tcp/0", fast_config(), gov_a, obj_a)
+        .await
+        .expect("node_a start");
+    let (node_b, _rx_b) = Libp2pNode::start("/ip4/127.0.0.1/tcp/0", fast_config(), gov_b, obj_b)
+        .await
+        .expect("node_b start");
+    connect_pair(&node_a, &node_b).await;
+
+    // RestrictedTor is fail-closed
+    assert!(matches!(
+        node_a
+            .announce_provider(&repo_id, TransportProfile::RestrictedTor)
+            .await,
+        Err(PortError::Network(_))
+    ));
+    assert!(matches!(
+        node_a
+            .find_providers(&repo_id, TransportProfile::RestrictedTor)
+            .await,
+        Err(PortError::Network(_))
+    ));
+
+    // Missing record -> empty list
+    let missing = node_b
+        .find_providers(&repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("missing lookup ok");
+    assert!(missing.is_empty());
+
+    // Valid announce and discover across 2 Kademlia nodes
+    node_a
+        .announce_provider(&repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("announce ok");
+    let found = node_b
+        .find_providers(&repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("find ok");
+    assert!(found.iter().any(|p| p.peer_id == node_a.local_peer_id()));
+
+    // Poisoned / stale record rejected cleanly
+    let stale_repo = "cd".repeat(32);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("time")
+        .as_secs();
+    let stale_set = DhtProviderRecordSet {
+        schema_version: 1,
+        repo_id: stale_repo.clone(),
+        providers: vec![DhtProviderEntry {
+            repo_id: stale_repo.clone(),
+            peer_id: node_a.local_peer_id().to_string(),
+            addresses: vec!["/ip4/127.0.0.1/tcp/4001".into()],
+            published_at_unix_secs: now.saturating_sub(7200),
+            ttl_secs: 60,
+        }],
+    };
+    let stale_raw = encode_provider_record_set(&stale_set, &P2pLimits::default()).expect("encode");
+    node_a
+        .put_raw_dht_record(&stale_repo, stale_raw)
+        .await
+        .expect("put stale");
+    let stale_found = node_b
+        .find_providers(&stale_repo, TransportProfile::StandardP2p)
+        .await
+        .expect("stale lookup ok");
+    assert!(stale_found.is_empty());
+
+    let corrupt_repo = "ef".repeat(32);
+    node_a
+        .put_raw_dht_record(&corrupt_repo, b"{not-json".to_vec())
+        .await
+        .expect("put corrupt");
+    assert!(matches!(
+        node_b
+            .find_providers(&corrupt_repo, TransportProfile::StandardP2p)
+            .await,
+        Err(PortError::Network(_))
+    ));
+
+    // Oversized DHT record rejected by validator
+    let oversized = vec![b'a'; P2pLimits::default().max_dht_record_bytes + 10];
+    assert!(matches!(
+        decode_and_validate_dht_record(
+            &corrupt_repo,
+            &oversized,
+            now,
+            &P2pLimits::default(),
+            86_400,
+            300,
+        ),
+        Err(PortError::Network(_))
+    ));
+
+    // Future-dated DHT record beyond clock skew returns no accepted providers
+    let future_repo = "dc".repeat(32);
+    let future_set = DhtProviderRecordSet {
+        schema_version: 1,
+        repo_id: future_repo.clone(),
+        providers: vec![DhtProviderEntry {
+            repo_id: future_repo.clone(),
+            peer_id: node_a.local_peer_id().to_string(),
+            addresses: vec!["/ip4/127.0.0.1/tcp/4001".into()],
+            published_at_unix_secs: now + 3600,
+            ttl_secs: 7200,
+        }],
+    };
+    let future_raw = encode_provider_record_set(&future_set, &P2pLimits::default()).expect("encode");
+    node_a
+        .put_raw_dht_record(&future_repo, future_raw)
+        .await
+        .expect("put future");
+    let future_found = node_b
+        .find_providers(&future_repo, TransportProfile::StandardP2p)
+        .await
+        .expect("future lookup ok");
+    assert!(future_found.is_empty());
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn down_peer_and_mid_transfer_disconnect_clean_up_staging() {
+    let repo_id = "12".repeat(32);
+    let obj_id = "feedface";
+    let staging_dir = temp_dir("disconnect-staging");
+
+    let gov_a = Arc::new(InMemoryGovernanceSource::new());
+    let obj_a = Arc::new(InMemoryObjectSource::new());
+    let gov_b = Arc::new(InMemoryGovernanceSource::new());
+    let obj_b = Arc::new(InMemoryObjectSource::new());
+
+    let data = vec![0x42u8; 4096];
+    obj_b.insert_object(&repo_id, obj_id, data, 1024);
+
+    let (node_a, _rx_a) = Libp2pNode::start("/ip4/127.0.0.1/tcp/0", fast_config(), gov_a, obj_a)
+        .await
+        .expect("node_a start");
+    let (node_b, _rx_b) = Libp2pNode::start("/ip4/127.0.0.1/tcp/0", fast_config(), gov_b, obj_b.clone())
+        .await
+        .expect("node_b start");
+    let peer_b = node_b.local_peer_id().to_string();
+
+    // Down peer / disconnected peer fails cleanly
+    node_b.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let res = node_a
+        .fetch_latest_policy(&peer_b, &repo_id, TransportProfile::StandardP2p)
+        .await;
+    assert!(matches!(
+        res,
+        Err(PortError::PeerUnreachable(_) | PortError::Timeout | PortError::Network(_))
+    ));
+
+    // Mid-transfer disconnect aborts and leaves no .part file
+    let gov_c = Arc::new(InMemoryGovernanceSource::new());
+    let obj_c = Arc::new(InMemoryObjectSource::new());
+    obj_c.insert_object(&repo_id, obj_id, vec![0x55u8; 4096], 1024);
+    obj_c.set_chunk_delay(Some(Duration::from_millis(250)));
+
+    let (node_c, _rx_c) = Libp2pNode::start("/ip4/127.0.0.1/tcp/0", fast_config(), gov_c, obj_c)
+        .await
+        .expect("node_c start");
+    connect_pair(&node_a, &node_c).await;
+
+    let peer_c = node_c.local_peer_id().to_string();
+    let node_c_killer = node_c.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        node_c_killer.shutdown().await;
+    });
+
+    let transfer_res = node_a
+        .fetch_object_chunked(&peer_c, &repo_id, obj_id, TransportProfile::StandardP2p, &staging_dir)
+        .await;
+    assert!(transfer_res.is_err());
+
+    if staging_dir.exists() {
+        let entries: Vec<_> = std::fs::read_dir(&staging_dir)
+            .expect("read staging dir")
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(entries.is_empty(), "leftover staging files: {entries:?}");
+    }
+
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    node_a.shutdown().await;
+    node_c.shutdown().await;
+}
+
+#[tokio::test]
+async fn timeout_and_late_response_do_not_corrupt_subsequent_requests() {
+    let signer = Ed25519KeySigner::from_seed_bytes([21u8; 32]);
+    let (repo_id, _doc, v1, _v2, _ref_up) = make_signed_genesis_and_v2(&signer).await;
+
+    let mut cfg = fast_config();
+    cfg.timeouts.request_response_timeout = Duration::from_millis(150);
+    cfg.retry.max_attempts = 1;
+
+    let gov_a = Arc::new(InMemoryGovernanceSource::new());
+    let obj_a = Arc::new(InMemoryObjectSource::new());
+    let gov_b = Arc::new(InMemoryGovernanceSource::new());
+    let obj_b = Arc::new(InMemoryObjectSource::new());
+    gov_b.insert_policy(v1.clone());
+    gov_b.set_response_delay(Some(Duration::from_millis(450)));
+
+    let (node_a, _rx_a) = Libp2pNode::start("/ip4/127.0.0.1/tcp/0", cfg, gov_a, obj_a)
+        .await
+        .expect("node_a start");
+    let (node_b, _rx_b) = Libp2pNode::start("/ip4/127.0.0.1/tcp/0", fast_config(), gov_b.clone(), obj_b)
+        .await
+        .expect("node_b start");
+    connect_pair(&node_a, &node_b).await;
+
+    // First call times out
+    let timed_out = node_a
+        .fetch_latest_policy(node_b.local_peer_id(), &repo_id, TransportProfile::StandardP2p)
+        .await;
+    assert_eq!(timed_out, Err(PortError::Timeout));
+
+    // Wait for late response to pass, then clear delay and verify next request works cleanly
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    gov_b.set_response_delay(None);
+
+    let ok = node_a
+        .fetch_latest_policy(node_b.local_peer_id(), &repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("second fetch ok");
+    assert_eq!(ok, Some(v1));
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn sync_service_authenticates_valid_chain_rejects_invalid_and_never_broadcasts_on_store_failure()
+{
+    let signer = Ed25519KeySigner::from_seed_bytes([33u8; 32]);
+    let (repo_id, identity_doc, v1, v2, ref_update) = make_signed_genesis_and_v2(&signer).await;
+
+    let store_dir = temp_dir("sync-store");
+    let store = SharedFsStore(Arc::new(FsStore::open(&store_dir).expect("open store")));
+    store
+        .init_repo_atomic(&repo_id, &identity_doc, &v1)
+        .await
+        .expect("init repo");
+
+    // Remote peer serving valid v1, v2 and ref_update
+    let remote_gov = Arc::new(InMemoryGovernanceSource::new());
+    remote_gov.insert_policy(v1.clone());
+    remote_gov.insert_policy(v2.clone());
+    remote_gov.insert_ref_update(ref_update.clone());
+    let (remote_node, mut remote_rx) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        remote_gov,
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("remote start");
+
+    let (local_node, _local_rx) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("local start");
+    connect_pair(&local_node, &remote_node).await;
+
+    remote_node
+        .announce_provider(&repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("announce remote");
+
+    // 1. Valid sync v1 -> v2 + ref update succeeds
+    let sync = SyncService::new(store.clone(), store.clone(), local_node.clone(), local_node.clone());
+    let report = sync
+        .sync_repo(&repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("sync ok");
+    assert_eq!(report.synced_policy_version, 2);
+    assert_eq!(report.policies_saved, 1);
+    assert_eq!(report.refs_updated, 1);
+
+    // 2. Invalid/corrupt remote chain fails without mutating local store
+    let bad_dir = temp_dir("sync-bad-store");
+    let bad_store_inner = Arc::new(FsStore::open(&bad_dir).expect("open bad store"));
+    let bad_store = SharedFsStore(bad_store_inner.clone());
+    bad_store
+        .init_repo_atomic(&repo_id, &identity_doc, &v1)
+        .await
+        .expect("init bad store");
+
+    let mut forged_v2 = v2.clone();
+    forged_v2.payload.prev_policy_hash = Some("ff".repeat(32));
+    let bad_gov = Arc::new(InMemoryGovernanceSource::new());
+    bad_gov.insert_policy(v1.clone());
+    bad_gov.insert_policy(forged_v2);
+    let (bad_remote, _bad_rx) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        bad_gov,
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("bad remote start");
+
+    let (local_bad_node, _local_bad_rx) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("local bad start");
+    connect_pair(&local_bad_node, &bad_remote).await;
+    bad_remote
+        .announce_provider(&repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("announce bad remote");
+
+    let bad_sync = SyncService::new(
+        bad_store.clone(),
+        bad_store.clone(),
+        local_bad_node.clone(),
+        local_bad_node.clone(),
+    );
+    assert!(
+        bad_sync
+            .sync_repo(&repo_id, TransportProfile::StandardP2p)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        bad_store.get_latest_policy(&repo_id).await.expect("latest"),
+        Some(v1.clone())
+    );
+
+    // 3. Persistence failure in rotate_policy must NOT broadcast any message over P2P
+    bad_store_inner
+        .inject_next_fault(Some(CommitFaultPoint::WriteTemp))
+        .expect("inject fault");
+    let policy_service = PolicyService::new(
+        bad_store.clone(),
+        bad_store.clone(),
+        local_node.clone(),
+        signer,
+    );
+    assert!(
+        policy_service
+            .rotate_policy(&v2, TransportProfile::StandardP2p)
+            .await
+            .is_err()
+    );
+
+    // Confirm remote peer received zero inbound broadcast messages
+    let recv_res = tokio::time::timeout(Duration::from_millis(150), remote_rx.recv()).await;
+    assert!(
+        recv_res.is_err(),
+        "unexpected broadcast after persistence failure: {recv_res:?}"
+    );
+
+    // Confirm valid broadcast IS received and deduplicated once
+    local_node
+        .broadcast_policy(&v2, TransportProfile::StandardP2p)
+        .await
+        .expect("broadcast 1");
+    local_node
+        .broadcast_policy(&v2, TransportProfile::StandardP2p)
+        .await
+        .expect("broadcast 2 duplicate");
+    let msg = tokio::time::timeout(Duration::from_millis(500), remote_rx.recv())
+        .await
+        .expect("inbound wait")
+        .expect("inbound msg");
+    assert_eq!(msg, InboundGovernanceMessage::Policy(Box::new(v2)));
+    let dup = tokio::time::timeout(Duration::from_millis(150), remote_rx.recv()).await;
+    assert!(dup.is_err(), "duplicate broadcast should have been deduplicated");
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    let _ = std::fs::remove_dir_all(&bad_dir);
+    remote_node.shutdown().await;
+    local_node.shutdown().await;
+    bad_remote.shutdown().await;
+    local_bad_node.shutdown().await;
+}
+
+#[tokio::test]
+async fn chunked_object_transfer_retries_transient_failure_and_verifies_sha256() {
+    let repo_id = "99".repeat(32);
+    let obj_id = "deadbeef01";
+    let staging_dir = temp_dir("chunked-ok");
+
+    let payload: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+    let mut hasher = Sha256::new();
+    hasher.update(&payload);
+    let expected_sha = hex::encode(hasher.finalize());
+
+    let obj_source = Arc::new(InMemoryObjectSource::new());
+    obj_source.insert_object(&repo_id, obj_id, payload.clone(), 1024);
+    // Fail chunk 2 twice before succeeding on attempt 3
+    obj_source.inject_chunk_failures(&repo_id, obj_id, 2, 2);
+
+    let (server, _rx_s) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        obj_source,
+    )
+    .await
+    .expect("server start");
+    let (client, _rx_c) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("client start");
+    connect_pair(&client, &server).await;
+
+    let verified_path = client
+        .fetch_object_chunked(
+            server.local_peer_id(),
+            &repo_id,
+            obj_id,
+            TransportProfile::StandardP2p,
+            &staging_dir,
+        )
+        .await
+        .expect("chunked transfer ok");
+    let assembled = std::fs::read(&verified_path).expect("read verified");
+    assert_eq!(assembled, payload);
+
+    // Direct idempotency and corruption checks on ObjectStaging
+    let mut staging = ObjectStaging::create(&staging_dir, "cafebabe", payload.len() as u64, 5, 1024)
+        .await
+        .expect("staging create");
+    assert_eq!(staging.write_chunk(0, &payload[0..1024]).await, Ok(true));
+    assert_eq!(staging.write_chunk(0, &payload[0..1024]).await, Ok(false));
+    assert!(matches!(
+        staging.write_chunk(0, &vec![0u8; 1024]).await,
+        Err(PortError::Network(_))
+    ));
+    drop(staging);
+
+    // Oversized frame rejection check
+    let req = GovernanceRequest::FetchLatestPolicy {
+        repo_id: repo_id.clone(),
+    };
+    let encoded = encode_framed(&req, 512).expect("encode ok");
+    assert!(decode_framed::<GovernanceRequest>(&encoded, 512).is_ok());
+    assert!(matches!(
+        decode_framed::<GovernanceRequest>(&encoded, 16),
+        Err(PortError::Network(_))
+    ));
+
+    let _ = expected_sha;
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    server.shutdown().await;
+    client.shutdown().await;
+}
+
+struct StaticManifestSource {
+    manifest: ObjectManifest,
+}
+
+#[async_trait]
+impl ObjectReadSource for StaticManifestSource {
+    async fn get_manifest(
+        &self,
+        _repo_id: &str,
+        _object_id: &str,
+    ) -> Result<Option<ObjectManifest>, PortError> {
+        Ok(Some(self.manifest.clone()))
+    }
+
+    async fn get_chunk(
+        &self,
+        _repo_id: &str,
+        _object_id: &str,
+        _chunk_index: u32,
+    ) -> Result<Option<ObjectChunk>, PortError> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn rejects_malformed_manifests_without_panic_or_staging_files() {
+    let limits = P2pLimits::default();
+    let valid_hash = "aa".repeat(32);
+
+    let bad_manifests = [
+        // chunk_size = 0 with positive total_size (used to panic on div_ceil(0))
+        ObjectManifest {
+            object_id: "01ab".into(),
+            total_size: 100,
+            total_chunks: 1,
+            chunk_size: 0,
+            sha256_hex: valid_hash.clone(),
+        },
+        // empty object with non-zero total_chunks
+        ObjectManifest {
+            object_id: "01ab".into(),
+            total_size: 0,
+            total_chunks: 5000,
+            chunk_size: 1024,
+            sha256_hex: valid_hash.clone(),
+        },
+        // total_chunks exceeds max_chunks_per_object
+        ObjectManifest {
+            object_id: "01ab".into(),
+            total_size: (limits.max_chunks_per_object as u64 + 1) * 1024,
+            total_chunks: limits.max_chunks_per_object + 1,
+            chunk_size: 1024,
+            sha256_hex: valid_hash.clone(),
+        },
+        // total_size exceeds max_object_bytes
+        ObjectManifest {
+            object_id: "01ab".into(),
+            total_size: limits.max_object_bytes + 1,
+            total_chunks: 1,
+            chunk_size: 1024,
+            sha256_hex: valid_hash.clone(),
+        },
+        // invalid sha256_hex
+        ObjectManifest {
+            object_id: "01ab".into(),
+            total_size: 0,
+            total_chunks: 0,
+            chunk_size: 1024,
+            sha256_hex: "not-a-hash".into(),
+        },
+    ];
+
+    for m in &bad_manifests {
+        assert!(matches!(
+            validate_object_manifest("01ab", m, &limits),
+            Err(PortError::Network(_))
+        ));
+    }
+
+    // Over real transport: zero staging files created
+    let repo_id = "aa".repeat(32);
+    let staging_dir = temp_dir("malformed-manifest");
+    let bad_source = Arc::new(StaticManifestSource {
+        manifest: bad_manifests[0].clone(),
+    });
+    let (server, _rx_s) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        bad_source,
+    )
+    .await
+    .expect("server start");
+    let (client, _rx_c) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("client start");
+    connect_pair(&client, &server).await;
+
+    let res = client
+        .fetch_object_chunked(
+            server.local_peer_id(),
+            &repo_id,
+            "01ab",
+            TransportProfile::StandardP2p,
+            &staging_dir,
+        )
+        .await;
+    assert!(matches!(res, Err(PortError::Network(_))));
+    assert!(!staging_dir.exists());
+
+    server.shutdown().await;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn max_size_ff_chunk_fits_default_object_frame_and_invalid_config_rejected() {
+    let mut bad_cfg = P2pConfig::default();
+    bad_cfg.limits.max_object_frame_bytes = bad_cfg.limits.max_chunk_bytes;
+    assert!(matches!(bad_cfg.validate(), Err(PortError::InvalidInput(_))));
+
+    let default_cfg = P2pConfig::default();
+    assert!(default_cfg.validate().is_ok());
+
+    let worst_chunk = ObjectResponse::Chunk(Some(ObjectChunk {
+        object_id: "a".repeat(64),
+        chunk_index: u32::MAX,
+        total_chunks: u32::MAX,
+        data: vec![0xFFu8; default_cfg.limits.max_chunk_bytes],
+    }));
+    let encoded =
+        encode_framed(&worst_chunk, default_cfg.limits.max_object_frame_bytes).expect("encode ok");
+    let decoded: ObjectResponse =
+        decode_framed(&encoded, default_cfg.limits.max_object_frame_bytes).expect("decode ok");
+    assert_eq!(decoded, worst_chunk);
+
+    // End-to-end transfer of a worst-case 64 KiB 0xFF chunk with default limits
+    let repo_id = "bb".repeat(32);
+    let obj_id = "ff00c001";
+    let staging_dir = temp_dir("max-ff-chunk");
+    let payload = vec![0xFFu8; default_cfg.limits.max_chunk_bytes];
+    let obj_source = Arc::new(InMemoryObjectSource::new());
+    obj_source.insert_object(&repo_id, obj_id, payload.clone(), default_cfg.limits.max_chunk_bytes);
+
+    let (server, _rx_s) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        default_cfg.clone(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        obj_source,
+    )
+    .await
+    .expect("server start");
+    let (client, _rx_c) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        default_cfg,
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("client start");
+    connect_pair(&client, &server).await;
+
+    let path = client
+        .fetch_object_chunked(
+            server.local_peer_id(),
+            &repo_id,
+            obj_id,
+            TransportProfile::StandardP2p,
+            &staging_dir,
+        )
+        .await
+        .expect("max ff chunk transfer ok");
+    assert_eq!(std::fs::read(&path).expect("read"), payload);
+
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    server.shutdown().await;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropped_broadcast_when_queue_full_is_not_deduplicated() {
+    let signer = Ed25519KeySigner::from_seed_bytes([44u8; 32]);
+    let (_repo_id, _doc, v1, v2, _ref_up) = make_signed_genesis_and_v2(&signer).await;
+
+    let mut receiver_cfg = fast_config();
+    receiver_cfg.inbound_channel_capacity = 1;
+
+    let (receiver, mut rx) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        receiver_cfg,
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("receiver start");
+    let (sender, _rx_s) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("sender start");
+    connect_pair(&sender, &receiver).await;
+
+    // Fill the capacity-1 queue with v1
+    sender
+        .broadcast_policy(&v1, TransportProfile::StandardP2p)
+        .await
+        .expect("broadcast v1");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Send v2 while queue is full -> must be dropped and NOT added to dedup
+    sender
+        .broadcast_policy(&v2, TransportProfile::StandardP2p)
+        .await
+        .expect("broadcast v2 while full");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Drain v1
+    let first = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+        .await
+        .expect("recv v1 timeout")
+        .expect("recv v1");
+    assert_eq!(first, InboundGovernanceMessage::Policy(Box::new(v1)));
+
+    // Retry v2 now that queue has space -> must be delivered (not deduplicated)
+    sender
+        .broadcast_policy(&v2, TransportProfile::StandardP2p)
+        .await
+        .expect("retry broadcast v2");
+    let second = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+        .await
+        .expect("recv v2 timeout")
+        .expect("recv v2");
+    assert_eq!(second, InboundGovernanceMessage::Policy(Box::new(v2)));
+
+    receiver.shutdown().await;
+    sender.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbound_task_limit_rejects_excess_concurrent_requests_per_peer() {
+    let signer = Ed25519KeySigner::from_seed_bytes([55u8; 32]);
+    let (repo_id, _doc, v1, _v2, _ref_up) = make_signed_genesis_and_v2(&signer).await;
+
+    let mut server_cfg = fast_config();
+    server_cfg.limits.max_inbound_tasks_per_peer = 1;
+    server_cfg.limits.max_inbound_tasks_global = 2;
+
+    let mut client_cfg = fast_config();
+    client_cfg.retry.max_attempts = 1;
+
+    let gov_s = Arc::new(InMemoryGovernanceSource::new());
+    gov_s.insert_policy(v1.clone());
+    gov_s.set_response_delay(Some(Duration::from_millis(200)));
+
+    let (server, _rx_s) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        server_cfg,
+        gov_s,
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("server start");
+    let (client, _rx_c) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        client_cfg,
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("client start");
+    connect_pair(&client, &server).await;
+
+    let peer_s = server.local_peer_id().to_string();
+    let (r1, r2) = tokio::join!(
+        client.fetch_latest_policy(&peer_s, &repo_id, TransportProfile::StandardP2p),
+        client.fetch_latest_policy(&peer_s, &repo_id, TransportProfile::StandardP2p),
+    );
+
+    let ok_count = [r1.is_ok(), r2.is_ok()].into_iter().filter(|b| *b).count();
+    let err_count = [
+        matches!(r1, Err(PortError::Network(_))),
+        matches!(r2, Err(PortError::Network(_))),
+    ]
+    .into_iter()
+    .filter(|b| *b)
+    .count();
+    assert_eq!(ok_count, 1, "expected exactly 1 ok: r1={r1:?}, r2={r2:?}");
+    assert_eq!(err_count, 1, "expected exactly 1 concurrency rejection: r1={r1:?}, r2={r2:?}");
+
+    server.shutdown().await;
+    client.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_dials_correlate_independently() {
+    let (node_a, _rx_a) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("node_a start");
+    let (node_b, _rx_b) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("node_b start");
+
+    let valid_addr = node_b.listen_addrs().await.expect("b addrs")[0].clone();
+    // Bind and immediately release an ephemeral port so dialing it fails deterministically
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let closed_port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    let bad_addr = format!("/ip4/127.0.0.1/tcp/{closed_port}");
+
+    let (res_bad, res_ok) = tokio::join!(node_a.dial_addr(&bad_addr), node_a.dial_addr(&valid_addr));
+    assert!(
+        matches!(res_bad, Err(PortError::PeerUnreachable(_) | PortError::Timeout)),
+        "expected closed port dial failure, got {res_bad:?}"
+    );
+    assert_eq!(res_ok, Ok(()));
+
+    node_a.shutdown().await;
+    node_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn rejects_genesis_substitution_with_lowered_threshold_over_libp2p() {
+    let owner1 = Ed25519KeySigner::from_seed_bytes([61u8; 32]);
+    let owner2 = Ed25519KeySigner::from_seed_bytes([62u8; 32]);
+    let pk1 = owner1.public_key().await.expect("pk1");
+    let pk2 = owner2.public_key().await.expect("pk2");
+    let council = vec![
+        CouncilMember {
+            public_key: pk1,
+            role: Role::Owner,
+        },
+        CouncilMember {
+            public_key: pk2,
+            role: Role::Owner,
+        },
+    ];
+    let mut branches = BTreeMap::new();
+    branches.insert(
+        "refs/heads/main".into(),
+        QuorumRule {
+            min_approvals: 2,
+            allowed_roles: vec![Role::Owner],
+        },
+    );
+    let policy_rule = QuorumRule {
+        min_approvals: 2,
+        allowed_roles: vec![Role::Owner],
+    };
+    let provisional = PolicyPayload {
+        version: 1,
+        repo_id: "00".repeat(32),
+        prev_policy_hash: None,
+        council: council.clone(),
+        protected_branches: branches.clone(),
+        policy_change_rule: policy_rule.clone(),
+    };
+    let identity_doc = RepoIdentityDoc {
+        schema_version: 1,
+        created_at_unix: 1_700_000_000,
+        nonce_hex: "cc".repeat(16),
+        initial_council: council.clone(),
+        genesis_policy_hash: provisional.genesis_config_hash().expect("hash"),
+        alias_hint: Some("quorum-test".into()),
+    };
+    let repo_id = identity_doc.compute_repo_id().expect("repo_id");
+
+    // Remote peer serves a forged genesis with lowered threshold (1-of-2 instead of 2-of-2)
+    let mut lowered_branches = branches;
+    if let Some(rule) = lowered_branches.get_mut("refs/heads/main") {
+        rule.min_approvals = 1;
+    }
+    let forged_payload = PolicyPayload {
+        version: 1,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: None,
+        council,
+        protected_branches: lowered_branches,
+        policy_change_rule: QuorumRule {
+            min_approvals: 1,
+            allowed_roles: vec![Role::Owner],
+        },
+    };
+    let forged_sig = owner1
+        .sign_canonical(&forged_payload.canonical_bytes().expect("bytes"))
+        .await
+        .expect("sig");
+    let forged_v1 = SignedPolicyDocument {
+        payload: forged_payload,
+        signatures: vec![forged_sig],
+    };
+
+    let store_dir = temp_dir("genesis-sub-store");
+    let store = SharedFsStore(Arc::new(FsStore::open(&store_dir).expect("open store")));
+    store
+        .save_repo_identity(&repo_id, &identity_doc)
+        .await
+        .expect("save identity");
+
+    let remote_gov = Arc::new(InMemoryGovernanceSource::new());
+    remote_gov.insert_policy(forged_v1);
+    let (remote, _rx_r) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        remote_gov,
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("remote start");
+    let (local, _rx_l) = Libp2pNode::start(
+        "/ip4/127.0.0.1/tcp/0",
+        fast_config(),
+        Arc::new(InMemoryGovernanceSource::new()),
+        Arc::new(InMemoryObjectSource::new()),
+    )
+    .await
+    .expect("local start");
+    connect_pair(&local, &remote).await;
+    remote
+        .announce_provider(&repo_id, TransportProfile::StandardP2p)
+        .await
+        .expect("announce");
+
+    let sync = SyncService::new(store.clone(), store.clone(), local.clone(), local.clone());
+    assert!(
+        sync.sync_repo(&repo_id, TransportProfile::StandardP2p)
+            .await
+            .is_err()
+    );
+    // Nothing written to local policy store
+    assert!(store.list_policies(&repo_id).await.expect("list").is_empty());
+    assert_eq!(store.get_latest_policy(&repo_id).await.expect("latest"), None);
+
+    let _ = std::fs::remove_dir_all(&store_dir);
+    remote.shutdown().await;
+    local.shutdown().await;
+}
