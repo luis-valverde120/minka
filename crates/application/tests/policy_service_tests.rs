@@ -144,6 +144,25 @@ impl RepoStore for FakeStore {
         Ok(())
     }
 
+    async fn record_vote_and_apply_ref_atomic(
+        &self,
+        _expected_policy_hash: &str,
+        _vote: &ProposalVote,
+        _ref_update: Option<&SignedRefUpdate>,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn apply_sync_batch_atomic(
+        &self,
+        _repo_id: &str,
+        _expected_local_policy_hash: Option<&str>,
+        _new_policies: &[SignedPolicyDocument],
+        _ref_updates: &[SignedRefUpdate],
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
     async fn get_ref_tip(
         &self,
         _repo_id: &str,

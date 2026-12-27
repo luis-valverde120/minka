@@ -22,6 +22,76 @@ pub struct InitRepoResult {
     pub genesis_policy: SignedPolicyDocument,
 }
 
+/// Autentica una secuencia ordenada en memoria de políticas desde `v1` hasta la punta
+/// contra `RepoIdentityDoc` (sin depender del estado almacenado).
+pub(crate) fn verify_policy_slice(
+    repo_id: &str,
+    identity_doc: &RepoIdentityDoc,
+    policies: &[SignedPolicyDocument],
+) -> Result<SignedPolicyDocument, ApplicationError> {
+    if policies.is_empty() {
+        return Err(ApplicationError::MissingPolicyChain(repo_id.to_string()));
+    }
+
+    let genesis = &policies[0];
+    if genesis.payload.repo_id != repo_id {
+        return Err(DomainError::RepoIdMismatch.into());
+    }
+    genesis.verify_against_previous(None)?;
+
+    if !councils_equivalent(&identity_doc.initial_council, &genesis.payload.council)? {
+        return Err(ApplicationError::GenesisCouncilMismatch);
+    }
+
+    if genesis.payload.genesis_config_hash()? != identity_doc.genesis_policy_hash {
+        return Err(ApplicationError::GenesisPolicyMismatch);
+    }
+
+    for pair in policies.windows(2) {
+        let prev = &pair[0];
+        let next = &pair[1];
+        if next.payload.repo_id != repo_id {
+            return Err(DomainError::RepoIdMismatch.into());
+        }
+        next.verify_against_previous(Some(prev))?;
+    }
+
+    Ok(policies[policies.len() - 1].clone())
+}
+
+/// Carga y autentica toda la cadena de políticas locales desde `v1` hasta la punta vigente.
+pub(crate) async fn verify_policy_chain_from_stores<R, P>(
+    repo_store: &R,
+    policy_store: &P,
+    repo_id: &str,
+) -> Result<(RepoIdentityDoc, SignedPolicyDocument), ApplicationError>
+where
+    R: RepoStore,
+    P: PolicyStore,
+{
+    let identity_doc = repo_store
+        .get_repo_identity(repo_id)
+        .await?
+        .ok_or_else(|| ApplicationError::RepoNotFound(repo_id.to_string()))?;
+
+    identity_doc.verify_repo_id(repo_id)?;
+
+    let mut policies = policy_store.list_policies(repo_id).await?;
+    if policies.is_empty() {
+        return Err(ApplicationError::MissingPolicyChain(repo_id.to_string()));
+    }
+
+    policies.sort_by_key(|p| p.payload.version);
+    let tip = verify_policy_slice(repo_id, &identity_doc, &policies)?;
+
+    match policy_store.get_latest_policy(repo_id).await? {
+        Some(latest) if latest == tip => Ok((identity_doc, tip)),
+        _ => Err(ApplicationError::InconsistentLatestPolicy(
+            repo_id.to_string(),
+        )),
+    }
+}
+
 pub struct PolicyService<R, P, T, S>
 where
     R: RepoStore,
@@ -119,51 +189,9 @@ where
         &self,
         repo_id: &str,
     ) -> Result<SignedPolicyDocument, ApplicationError> {
-        let identity_doc = self
-            .repo_store
-            .get_repo_identity(repo_id)
-            .await?
-            .ok_or_else(|| ApplicationError::RepoNotFound(repo_id.to_string()))?;
-
-        identity_doc.verify_repo_id(repo_id)?;
-
-        let mut policies = self.policy_store.list_policies(repo_id).await?;
-        if policies.is_empty() {
-            return Err(ApplicationError::MissingPolicyChain(repo_id.to_string()));
-        }
-
-        policies.sort_by_key(|p| p.payload.version);
-
-        let genesis = &policies[0];
-        if genesis.payload.repo_id != repo_id {
-            return Err(DomainError::RepoIdMismatch.into());
-        }
-        genesis.verify_against_previous(None)?;
-
-        if !councils_equivalent(&identity_doc.initial_council, &genesis.payload.council)? {
-            return Err(ApplicationError::GenesisCouncilMismatch);
-        }
-
-        if genesis.payload.genesis_config_hash()? != identity_doc.genesis_policy_hash {
-            return Err(ApplicationError::GenesisPolicyMismatch);
-        }
-
-        for pair in policies.windows(2) {
-            let prev = &pair[0];
-            let next = &pair[1];
-            if next.payload.repo_id != repo_id {
-                return Err(DomainError::RepoIdMismatch.into());
-            }
-            next.verify_against_previous(Some(prev))?;
-        }
-
-        let tip = &policies[policies.len() - 1];
-        match self.policy_store.get_latest_policy(repo_id).await? {
-            Some(latest) if latest == *tip => Ok(tip.clone()),
-            _ => Err(ApplicationError::InconsistentLatestPolicy(
-                repo_id.to_string(),
-            )),
-        }
+        let (_identity_doc, tip) =
+            verify_policy_chain_from_stores(&self.repo_store, &self.policy_store, repo_id).await?;
+        Ok(tip)
     }
 
     /// Autentica la cadena vigente, valida la nueva política contra ella,

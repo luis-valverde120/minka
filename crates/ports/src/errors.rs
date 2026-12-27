@@ -9,6 +9,9 @@ pub enum PortError {
     #[error("state conflict: {0}")]
     Conflict(String),
 
+    #[error("concurrent policy rotation detected (expected policy hash {expected_policy_hash})")]
+    PolicyChanged { expected_policy_hash: String },
+
     #[error("storage error: {0}")]
     Storage(String),
 

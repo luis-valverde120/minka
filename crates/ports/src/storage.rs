@@ -50,6 +50,45 @@ pub trait RepoStore: Send + Sync {
     /// - La validación de firmas, roles y quórum permanece en `domain`/`application`.
     async fn save_ref_update(&self, update: &SignedRefUpdate) -> Result<(), PortError>;
 
+    /// Persiste un voto y, si `ref_update` es `Some`, aplica la actualización de referencia en
+    /// una sola operación atómica condicionada a que la política vigente siga teniendo
+    /// `expected_policy_hash`.
+    ///
+    /// Contrato:
+    /// - Operación todo-o-nada: si cualquier verificación o escritura falla, no debe persistirse
+    ///   ni el voto ni la actualización de referencia.
+    /// - Debe comprobar atómicamente que el hash de la última política almacenada para el
+    ///   repositorio siga siendo `expected_policy_hash`; si rotó concurrentemente, debe abortar
+    ///   y devolver `PortError::PolicyChanged`.
+    /// - Si `ref_update` es `Some`, debe comprobar atómicamente `expected_previous_commit`
+    ///   contra la punta actual y devolver `PortError::Conflict` ante discrepancias.
+    async fn record_vote_and_apply_ref_atomic(
+        &self,
+        expected_policy_hash: &str,
+        vote: &ProposalVote,
+        ref_update: Option<&SignedRefUpdate>,
+    ) -> Result<(), PortError>;
+
+    /// Persiste en un solo lote atómico las políticas nuevas y las actualizaciones de referencia
+    /// validadas por sincronización, condicionadas a `expected_local_policy_hash` y a la punta
+    /// previa de cada referencia.
+    ///
+    /// Contrato:
+    /// - Operación todo-o-nada: si falla cualquier verificación o escritura intermedia del lote,
+    ///   no debe quedar ningún estado parcial persistido.
+    /// - Debe comprobar atómicamente que el hash de la última política local coincida con
+    ///   `expected_local_policy_hash` (`None` si aún no había políticas locales); si cambió
+    ///   concurrentemente, debe devolver `PortError::PolicyChanged`.
+    /// - Para cada elemento de `ref_updates`, debe comprobar atómicamente
+    ///   `expected_previous_commit` y devolver `PortError::Conflict` ante discrepancias.
+    async fn apply_sync_batch_atomic(
+        &self,
+        repo_id: &str,
+        expected_local_policy_hash: Option<&str>,
+        new_policies: &[SignedPolicyDocument],
+        ref_updates: &[SignedRefUpdate],
+    ) -> Result<(), PortError>;
+
     async fn get_ref_tip(&self, repo_id: &str, ref_name: &str)
     -> Result<Option<ObjectId>, PortError>;
 
