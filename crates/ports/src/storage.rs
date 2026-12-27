@@ -9,6 +9,21 @@ use crate::errors::PortError;
 /// Almacén local de documentos de identidad, referencias y propuestas por `RepoId`.
 #[async_trait]
 pub trait RepoStore: Send + Sync {
+    /// Persiste atómicamente el documento de identidad inicial (`RepoIdentityDoc`) junto con su
+    /// política génesis `v1` (`SignedPolicyDocument`).
+    ///
+    /// Contrato:
+    /// - Operación todo-o-nada: si falla cualquier parte de la escritura, no debe quedar ningún
+    ///   estado parcial persistido (ni identidad sin política `v1` ni política sin identidad).
+    /// - `repo_id` debe coincidir con el hash inmutable de `doc` y con `genesis_policy.payload.repo_id`.
+    /// - Ante conflictos con datos existentes distintos debe devolver `PortError::Conflict`.
+    async fn init_repo_atomic(
+        &self,
+        repo_id: &str,
+        doc: &RepoIdentityDoc,
+        genesis_policy: &SignedPolicyDocument,
+    ) -> Result<(), PortError>;
+
     /// Persiste el documento de identidad inicial del repositorio.
     ///
     /// Contrato:

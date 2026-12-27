@@ -1,9 +1,8 @@
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 
 use crate::errors::DomainError;
-use crate::identity::{CouncilMember, HashHex, RepoId, parse_verifying_key, sha256_hex};
+use crate::identity::{CouncilMember, HashHex, RepoId, council_role_map, councils_equivalent, sha256_hex};
+use crate::policy::PolicyPayload;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoIdentityDoc {
@@ -16,18 +15,47 @@ pub struct RepoIdentityDoc {
 }
 
 impl RepoIdentityDoc {
-    /// Valida que el concilio inicial no esté vacío y no contenga claves inválidas ni duplicadas.
+    /// Valida que el concilio inicial no esté vacío, no contenga claves inválidas ni duplicadas
+    /// y que `genesis_policy_hash` sea un hash SHA-256 hex en minúsculas válido.
     pub fn validate(&self) -> Result<(), DomainError> {
         if self.initial_council.is_empty() {
             return Err(DomainError::EmptyCouncil);
         }
 
-        let mut seen_keys: HashSet<[u8; 32]> = HashSet::new();
-        for member in &self.initial_council {
-            let key_bytes = parse_verifying_key(&member.public_key)?.to_bytes();
-            if !seen_keys.insert(key_bytes) {
-                return Err(DomainError::DuplicateSigner(member.public_key.clone()));
-            }
+        council_role_map(&self.initial_council)?;
+
+        let valid_hash = self.genesis_policy_hash.len() == 64
+            && self
+                .genesis_policy_hash
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid_hash {
+            return Err(DomainError::Serialization(
+                "invalid genesis_policy_hash: must be 64 lowercase hex characters".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// Verifica que la política génesis `v1` coincida con el concilio inicial y el compromiso
+    /// `genesis_policy_hash` anclado en este documento de identidad.
+    pub fn verify_genesis_policy(&self, genesis_policy: &PolicyPayload) -> Result<(), DomainError> {
+        self.validate()?;
+
+        if genesis_policy.version != 1 {
+            return Err(DomainError::NonConsecutivePolicyVersion {
+                expected: 1,
+                actual: genesis_policy.version,
+            });
+        }
+
+        if !councils_equivalent(&self.initial_council, &genesis_policy.council)? {
+            return Err(DomainError::BrokenPolicyChain);
+        }
+
+        if genesis_policy.genesis_config_hash()? != self.genesis_policy_hash {
+            return Err(DomainError::BrokenPolicyChain);
         }
 
         Ok(())
@@ -137,5 +165,79 @@ mod tests {
 
         doc.nonce_hex = "cafebabe".into();
         assert_eq!(doc.verify_repo_id(&id), Err(DomainError::RepoIdMismatch));
+    }
+
+    #[test]
+    fn verify_genesis_policy_accepts_match_and_rejects_lowered_threshold() {
+        use std::collections::BTreeMap;
+
+        use crate::policy::{GenesisPolicyConfig, QuorumRule};
+
+        let council = vec![
+            CouncilMember {
+                public_key: test_pubkey(1),
+                role: Role::Owner,
+            },
+            CouncilMember {
+                public_key: test_pubkey(2),
+                role: Role::Maintainer,
+            },
+        ];
+        let mut protected_branches = BTreeMap::new();
+        protected_branches.insert(
+            "refs/heads/main".into(),
+            QuorumRule {
+                min_approvals: 2,
+                allowed_roles: vec![Role::Owner, Role::Maintainer],
+            },
+        );
+        let policy_change_rule = QuorumRule {
+            min_approvals: 2,
+            allowed_roles: vec![Role::Owner, Role::Maintainer],
+        };
+        let genesis_hash = GenesisPolicyConfig {
+            council: council.clone(),
+            protected_branches: protected_branches.clone(),
+            policy_change_rule: policy_change_rule.clone(),
+        }
+        .compute_hash()
+        .expect("genesis hash");
+
+        let doc = RepoIdentityDoc {
+            schema_version: 1,
+            created_at_unix: 1_700_000_000,
+            nonce_hex: "deadbeef".into(),
+            initial_council: council.clone(),
+            genesis_policy_hash: genesis_hash,
+            alias_hint: Some("demo-repo".into()),
+        };
+        let repo_id = doc.compute_repo_id().expect("repo_id");
+
+        let valid_v1 = PolicyPayload {
+            version: 1,
+            repo_id: repo_id.clone(),
+            prev_policy_hash: None,
+            council: council.clone(),
+            protected_branches: protected_branches.clone(),
+            policy_change_rule,
+        };
+        assert_eq!(doc.verify_genesis_policy(&valid_v1), Ok(()));
+
+        // Same council, lowered threshold (1 instead of 2) must be rejected
+        let substituted_v1 = PolicyPayload {
+            version: 1,
+            repo_id,
+            prev_policy_hash: None,
+            council,
+            protected_branches,
+            policy_change_rule: QuorumRule {
+                min_approvals: 1,
+                allowed_roles: vec![Role::Owner, Role::Maintainer],
+            },
+        };
+        assert_eq!(
+            doc.verify_genesis_policy(&substituted_v1),
+            Err(DomainError::BrokenPolicyChain)
+        );
     }
 }

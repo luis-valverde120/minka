@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::DomainError;
 use crate::identity::{
-    ObjectId, ProposalId, PublicKeyHex, RefName, RepoId, Role, SignatureProof, parse_verifying_key,
-    verify_signature,
+    ObjectId, ProposalId, PublicKeyHex, RefName, RepoId, Role, SignatureProof, council_role_map,
+    parse_verifying_key, verify_signature,
 };
 use crate::policy::PolicyPayload;
 
@@ -57,16 +57,7 @@ pub fn validate_object_id(oid: &str) -> Result<(), DomainError> {
 
 fn build_authority_roles(policy: &PolicyPayload) -> Result<HashMap<[u8; 32], Role>, DomainError> {
     policy.validate_structure()?;
-
-    let mut roles: HashMap<[u8; 32], Role> = HashMap::new();
-    for member in &policy.council {
-        let key_bytes = parse_verifying_key(&member.public_key)?.to_bytes();
-        if roles.insert(key_bytes, member.role).is_some() {
-            return Err(DomainError::DuplicateSigner(member.public_key.clone()));
-        }
-    }
-
-    Ok(roles)
+    council_role_map(&policy.council)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

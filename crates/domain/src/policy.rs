@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::errors::DomainError;
 use crate::identity::{
-    CouncilMember, HashHex, RefName, RepoId, Role, SignatureProof, parse_verifying_key, sha256_hex,
-    verify_signature,
+    CouncilMember, HashHex, RefName, RepoId, Role, SignatureProof, council_role_map,
+    parse_verifying_key, sha256_hex, verify_signature,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +17,25 @@ pub struct QuorumRule {
 impl QuorumRule {
     pub fn is_role_allowed(&self, role: Role) -> bool {
         self.allowed_roles.contains(&role)
+    }
+}
+
+/// Compromiso canónico de la configuración génesis independiente de `repo_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenesisPolicyConfig {
+    pub council: Vec<CouncilMember>,
+    pub protected_branches: BTreeMap<RefName, QuorumRule>,
+    pub policy_change_rule: QuorumRule,
+}
+
+impl GenesisPolicyConfig {
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, DomainError> {
+        serde_json::to_vec(self).map_err(|e| DomainError::Serialization(e.to_string()))
+    }
+
+    pub fn compute_hash(&self) -> Result<HashHex, DomainError> {
+        let bytes = self.canonical_bytes()?;
+        Ok(sha256_hex(&bytes))
     }
 }
 
@@ -40,6 +59,18 @@ impl PolicyPayload {
         Ok(sha256_hex(&bytes))
     }
 
+    pub fn genesis_config(&self) -> GenesisPolicyConfig {
+        GenesisPolicyConfig {
+            council: self.council.clone(),
+            protected_branches: self.protected_branches.clone(),
+            policy_change_rule: self.policy_change_rule.clone(),
+        }
+    }
+
+    pub fn genesis_config_hash(&self) -> Result<HashHex, DomainError> {
+        self.genesis_config().compute_hash()
+    }
+
     pub fn role_of(&self, public_key: &str) -> Option<Role> {
         self.council
             .iter()
@@ -52,13 +83,7 @@ impl PolicyPayload {
             return Err(DomainError::EmptyCouncil);
         }
 
-        let mut seen_keys: HashSet<[u8; 32]> = HashSet::new();
-        for member in &self.council {
-            let key_bytes = parse_verifying_key(&member.public_key)?.to_bytes();
-            if !seen_keys.insert(key_bytes) {
-                return Err(DomainError::DuplicateSigner(member.public_key.clone()));
-            }
-        }
+        council_role_map(&self.council)?;
 
         if self.version == 0 {
             return Err(DomainError::NonConsecutivePolicyVersion {
@@ -163,13 +188,7 @@ impl SignedPolicyDocument {
         // Para v1, los firmantes deben pertenecer a su propio concilio inicial;
         // para v2+, las firmas que autorizan el cambio deben venir de la política anterior vigente.
         let authority_policy = previous.unwrap_or(self);
-        let mut authority_roles: HashMap<[u8; 32], Role> = HashMap::new();
-        for member in &authority_policy.payload.council {
-            let key_bytes = parse_verifying_key(&member.public_key)?.to_bytes();
-            if authority_roles.insert(key_bytes, member.role).is_some() {
-                return Err(DomainError::DuplicateSigner(member.public_key.clone()));
-            }
-        }
+        let authority_roles = council_role_map(&authority_policy.payload.council)?;
 
         let rule = &authority_policy.payload.policy_change_rule;
         let canonical = self.canonical_bytes()?;

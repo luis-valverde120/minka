@@ -4,3 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+domain = { path = "../domain" }
+ports = { path = "../ports" }
+thiserror = "1"
+
+[dev-dependencies]
+async-trait = "0.1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hex = "0.4"

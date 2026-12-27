@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -91,6 +93,24 @@ pub fn verify_signature(
     verifying_key
         .verify_strict(canonical_message, &signature)
         .map_err(|_| DomainError::SignatureVerificationFailed(proof.signer_public_key.clone()))
+}
+
+/// Construye un mapa `[u8; 32] -> Role` validando claves públicas y rechazando duplicados
+/// por bytes decodificados.
+pub fn council_role_map(council: &[CouncilMember]) -> Result<HashMap<[u8; 32], Role>, DomainError> {
+    let mut roles = HashMap::with_capacity(council.len());
+    for member in council {
+        let key_bytes = parse_verifying_key(&member.public_key)?.to_bytes();
+        if roles.insert(key_bytes, member.role).is_some() {
+            return Err(DomainError::DuplicateSigner(member.public_key.clone()));
+        }
+    }
+    Ok(roles)
+}
+
+/// Compara dos concilios por sus claves públicas decodificadas (`[u8; 32]`) y roles.
+pub fn councils_equivalent(a: &[CouncilMember], b: &[CouncilMember]) -> Result<bool, DomainError> {
+    Ok(council_role_map(a)? == council_role_map(b)?)
 }
 
 #[cfg(test)]
