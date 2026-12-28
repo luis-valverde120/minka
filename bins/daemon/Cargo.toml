@@ -4,3 +4,17 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+adapter-p2p = { path = "../../crates/adapter-p2p" }
+adapter-signer = { path = "../../crates/adapter-signer" }
+adapter-store = { path = "../../crates/adapter-store" }
+application = { path = "../../crates/application" }
+async-trait = "0.1"
+domain = { path = "../../crates/domain" }
+ipc-protocol = { path = "../../crates/ipc-protocol" }
+ports = { path = "../../crates/ports" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+zeroize = "1"
+
+[dev-dependencies]
+hex = "0.4"
+getrandom = "0.2"
