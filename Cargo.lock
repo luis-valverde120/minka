@@ -388,6 +388,18 @@ dependencies = [
 [[package]]
 name = "cli"
 version = "0.1.0"
+dependencies = [
+ "adapter-signer",
+ "adapter-store",
+ "domain",
+ "getrandom 0.2.17",
+ "hex",
+ "ipc-protocol",
+ "ports",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "concurrent-queue"
@@ -524,6 +536,20 @@ dependencies = [
 [[package]]
 name = "daemon"
 version = "0.1.0"
+dependencies = [
+ "adapter-p2p",
+ "adapter-signer",
+ "adapter-store",
+ "application",
+ "async-trait",
+ "domain",
+ "getrandom 0.2.17",
+ "hex",
+ "ipc-protocol",
+ "ports",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "data-encoding"
@@ -1289,6 +1315,12 @@ dependencies = [
 [[package]]
 name = "ipc-protocol"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+]
 
 [[package]]
 name = "ipconfig"
@@ -2630,6 +2662,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "signal-hook-registry"
+version = "1.4.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
 name = "signature"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2888,6 +2930,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2 0.6.7",
  "tokio-macros",
  "windows-link 0.101.0",
