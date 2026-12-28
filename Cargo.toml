@@ -5,6 +5,19 @@ edition = "2024"
 
 [dependencies]
 
+[dev-dependencies]
+adapter-p2p = { path = "crates/adapter-p2p" }
+adapter-signer = { path = "crates/adapter-signer" }
+adapter-store = { path = "crates/adapter-store" }
+application = { path = "crates/application" }
+async-trait = "0.1"
+domain = { path = "crates/domain" }
+getrandom = "0.2"
+hex = "0.4"
+ports = { path = "crates/ports" }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+
 [workspace]
 resolver = "3"
 members = [

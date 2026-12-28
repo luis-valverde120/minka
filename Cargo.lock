@@ -1991,6 +1991,19 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "p2p-git-node"
 version = "0.1.0"
+dependencies = [
+ "adapter-p2p",
+ "adapter-signer",
+ "adapter-store",
+ "application",
+ "async-trait",
+ "domain",
+ "getrandom 0.2.17",
+ "hex",
+ "ports",
+ "sha2",
+ "tokio",
+]
 
 [[package]]
 name = "parking"
