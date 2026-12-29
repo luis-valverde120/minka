@@ -507,8 +507,14 @@ impl PeerDiscovery for FakeNetwork {
         &self,
         _repo_id: &str,
         _profile: TransportProfile,
-    ) -> Result<Vec<ProviderRecord>, PortError> {
-        Ok(self.state.lock().expect("lock").providers.clone())
+    ) -> Result<ports::ProviderDiscoveryOutcome, PortError> {
+        let providers = self.state.lock().expect("lock").providers.clone();
+        let candidates_inspected = providers.len();
+        Ok(ports::ProviderDiscoveryOutcome {
+            providers,
+            budget_exhausted: false,
+            candidates_inspected,
+        })
     }
 }
 
@@ -1586,4 +1592,657 @@ fn sync_rejects_broken_prev_hash_and_invalid_remote_ref_and_proposals_reject_cor
     );
     assert_eq!(store.vote_count(&repo_id, "prop-before-corrupt"), 0);
     assert_eq!(net.counts(), (1, 0, 0));
+}
+
+#[derive(Clone)]
+enum FakePeerResponse<T> {
+    Found(Option<T>),
+    Unreachable,
+    Timeout,
+}
+
+impl<T> FakePeerResponse<T> {
+    fn into_result(self) -> Result<Option<T>, PortError> {
+        match self {
+            Self::Found(v) => Ok(v),
+            Self::Unreachable => Err(PortError::PeerUnreachable("connection refused".into())),
+            Self::Timeout => Err(PortError::Timeout),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MultiProviderFakeNetwork {
+    providers: Vec<ProviderRecord>,
+    latest_responses: HashMap<String, FakePeerResponse<SignedPolicyDocument>>,
+    policy_responses: HashMap<(String, u64), FakePeerResponse<SignedPolicyDocument>>,
+    ref_responses: HashMap<(String, String), FakePeerResponse<SignedRefUpdate>>,
+}
+
+#[async_trait]
+impl PeerDiscovery for MultiProviderFakeNetwork {
+    async fn announce_provider(
+        &self,
+        _repo_id: &str,
+        _profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn find_providers(
+        &self,
+        _repo_id: &str,
+        _profile: TransportProfile,
+    ) -> Result<ports::ProviderDiscoveryOutcome, PortError> {
+        let providers = self.providers.clone();
+        let candidates_inspected = providers.len();
+        Ok(ports::ProviderDiscoveryOutcome {
+            providers,
+            budget_exhausted: false,
+            candidates_inspected,
+        })
+    }
+}
+
+#[async_trait]
+impl P2pTransport for MultiProviderFakeNetwork {
+    async fn fetch_latest_policy(
+        &self,
+        peer_id: &str,
+        _repo_id: &str,
+        _profile: TransportProfile,
+    ) -> Result<Option<SignedPolicyDocument>, PortError> {
+        self.latest_responses
+            .get(peer_id)
+            .cloned()
+            .map(FakePeerResponse::into_result)
+            .unwrap_or(Ok(None))
+    }
+
+    async fn fetch_policy(
+        &self,
+        peer_id: &str,
+        _repo_id: &str,
+        version: u64,
+        _profile: TransportProfile,
+    ) -> Result<Option<SignedPolicyDocument>, PortError> {
+        self.policy_responses
+            .get(&(peer_id.to_string(), version))
+            .cloned()
+            .map(FakePeerResponse::into_result)
+            .unwrap_or(Ok(None))
+    }
+
+    async fn fetch_ref_update(
+        &self,
+        peer_id: &str,
+        _repo_id: &str,
+        ref_name: &str,
+        _profile: TransportProfile,
+    ) -> Result<Option<SignedRefUpdate>, PortError> {
+        self.ref_responses
+            .get(&(peer_id.to_string(), ref_name.to_string()))
+            .cloned()
+            .map(FakePeerResponse::into_result)
+            .unwrap_or(Ok(None))
+    }
+
+    async fn broadcast_policy(
+        &self,
+        _policy: &SignedPolicyDocument,
+        _profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn broadcast_proposal(
+        &self,
+        _proposal: &Proposal,
+        _profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn broadcast_proposal_vote(
+        &self,
+        _vote: &ProposalVote,
+        _profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+
+    async fn broadcast_ref_update(
+        &self,
+        _update: &SignedRefUpdate,
+        _profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn sync_repo_fails_over_across_unreachable_timeout_and_malicious_providers() {
+    let store = FakeStore::default();
+    let bootstrap_net = FakeNetwork::default();
+    let (repo_id, _doc, v1, owner, m1, _contrib) = init_two_of_three_repo(&store, &bootstrap_net);
+
+    let v2_payload = PolicyPayload {
+        version: 2,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: Some(v1.policy_hash().expect("v1 hash")),
+        council: v1.payload.council.clone(),
+        protected_branches: v1.payload.protected_branches.clone(),
+        policy_change_rule: v1.payload.policy_change_rule.clone(),
+    };
+    let v2_bytes = v2_payload.canonical_bytes().expect("v2 bytes");
+    let valid_v2 = SignedPolicyDocument {
+        signatures: vec![owner.sign_bytes(&v2_bytes), m1.sign_bytes(&v2_bytes)],
+        payload: v2_payload,
+    };
+
+    let mut forged_v2 = valid_v2.clone();
+    forged_v2.payload.prev_policy_hash = Some("ff".repeat(32));
+
+    let ref_payload = domain::refs_and_proposals::RefUpdatePayload {
+        repo_id: repo_id.clone(),
+        ref_name: "refs/heads/main".into(),
+        expected_previous_commit: None,
+        new_commit: commit("5a"),
+        policy_version: 2,
+    };
+    let ref_bytes = ref_payload.canonical_bytes().expect("ref bytes");
+    let valid_ref = SignedRefUpdate {
+        payload: ref_payload,
+        approvals: vec![owner.sign_bytes(&ref_bytes), m1.sign_bytes(&ref_bytes)],
+    };
+
+    let make_provider = |peer_id: &str| ProviderRecord {
+        repo_id: repo_id.clone(),
+        peer_id: peer_id.to_string(),
+        addresses: vec!["/ip4/127.0.0.1/tcp/4001".into()],
+    };
+
+    let mut latest_responses = HashMap::new();
+    latest_responses.insert("peer-unreachable".into(), FakePeerResponse::Unreachable);
+    latest_responses.insert("peer-timeout".into(), FakePeerResponse::Timeout);
+    latest_responses.insert(
+        "peer-malicious".into(),
+        FakePeerResponse::Found(Some(forged_v2)),
+    );
+    latest_responses.insert(
+        "peer-healthy".into(),
+        FakePeerResponse::Found(Some(valid_v2.clone())),
+    );
+
+    let mut policy_responses = HashMap::new();
+    policy_responses.insert(
+        ("peer-malicious".into(), 1),
+        FakePeerResponse::Found(Some(v1.clone())),
+    );
+    policy_responses.insert(
+        ("peer-healthy".into(), 1),
+        FakePeerResponse::Found(Some(v1)),
+    );
+
+    let mut ref_responses = HashMap::new();
+    ref_responses.insert(
+        ("peer-healthy".into(), "refs/heads/main".into()),
+        FakePeerResponse::Found(Some(valid_ref)),
+    );
+
+    // 1. Only failing/malicious providers -> returns error and leaves local store untouched.
+    let bad_only_net = MultiProviderFakeNetwork {
+        providers: vec![
+            make_provider("peer-unreachable"),
+            make_provider("peer-timeout"),
+            make_provider("peer-malicious"),
+        ],
+        latest_responses: latest_responses.clone(),
+        policy_responses: policy_responses.clone(),
+        ref_responses: HashMap::new(),
+    };
+    let bad_sync = SyncService::new(
+        store.clone(),
+        store.clone(),
+        bad_only_net.clone(),
+        bad_only_net,
+    );
+    assert!(block_on(bad_sync.sync_repo(&repo_id, TransportProfile::StandardP2p)).is_err());
+    assert_eq!(store.policy_count(&repo_id), 1);
+    assert_eq!(store.ref_tip(&repo_id, "refs/heads/main"), None);
+
+    // 2. Adding a healthy provider after 3 bad ones -> skips bad providers and completes sync.
+    let failover_net = MultiProviderFakeNetwork {
+        providers: vec![
+            make_provider("peer-unreachable"),
+            make_provider("peer-timeout"),
+            make_provider("peer-malicious"),
+            make_provider("peer-healthy"),
+        ],
+        latest_responses,
+        policy_responses,
+        ref_responses,
+    };
+    let failover_sync = SyncService::new(
+        store.clone(),
+        store.clone(),
+        failover_net.clone(),
+        failover_net,
+    );
+    let report = block_on(failover_sync.sync_repo(&repo_id, TransportProfile::StandardP2p))
+        .expect("sync should fail over to healthy peer");
+    assert_eq!(report.synced_policy_version, 2);
+    assert_eq!(report.policies_saved, 1);
+    assert_eq!(report.refs_updated, 1);
+    assert_eq!(store.policy_count(&repo_id), 2);
+    assert_eq!(
+        store.ref_tip(&repo_id, "refs/heads/main"),
+        Some(commit("5a"))
+    );
+}
+
+#[derive(Clone)]
+struct BudgetedDiscoveryNetwork {
+    inner: MultiProviderFakeNetwork,
+    budget_exhausted: bool,
+    candidates_inspected: usize,
+}
+
+#[async_trait]
+impl PeerDiscovery for BudgetedDiscoveryNetwork {
+    async fn announce_provider(
+        &self,
+        repo_id: &str,
+        profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        self.inner.announce_provider(repo_id, profile).await
+    }
+
+    async fn find_providers(
+        &self,
+        _repo_id: &str,
+        _profile: TransportProfile,
+    ) -> Result<ports::ProviderDiscoveryOutcome, PortError> {
+        Ok(ports::ProviderDiscoveryOutcome {
+            providers: self.inner.providers.clone(),
+            budget_exhausted: self.budget_exhausted,
+            candidates_inspected: self.candidates_inspected,
+        })
+    }
+}
+
+#[async_trait]
+impl P2pTransport for BudgetedDiscoveryNetwork {
+    async fn fetch_latest_policy(
+        &self,
+        peer_id: &str,
+        repo_id: &str,
+        profile: TransportProfile,
+    ) -> Result<Option<SignedPolicyDocument>, PortError> {
+        self.inner
+            .fetch_latest_policy(peer_id, repo_id, profile)
+            .await
+    }
+
+    async fn fetch_policy(
+        &self,
+        peer_id: &str,
+        repo_id: &str,
+        version: u64,
+        profile: TransportProfile,
+    ) -> Result<Option<SignedPolicyDocument>, PortError> {
+        self.inner
+            .fetch_policy(peer_id, repo_id, version, profile)
+            .await
+    }
+
+    async fn fetch_ref_update(
+        &self,
+        peer_id: &str,
+        repo_id: &str,
+        ref_name: &str,
+        profile: TransportProfile,
+    ) -> Result<Option<SignedRefUpdate>, PortError> {
+        self.inner
+            .fetch_ref_update(peer_id, repo_id, ref_name, profile)
+            .await
+    }
+
+    async fn broadcast_policy(
+        &self,
+        policy: &SignedPolicyDocument,
+        profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        self.inner.broadcast_policy(policy, profile).await
+    }
+
+    async fn broadcast_proposal(
+        &self,
+        proposal: &Proposal,
+        profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        self.inner.broadcast_proposal(proposal, profile).await
+    }
+
+    async fn broadcast_proposal_vote(
+        &self,
+        vote: &ProposalVote,
+        profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        self.inner.broadcast_proposal_vote(vote, profile).await
+    }
+
+    async fn broadcast_ref_update(
+        &self,
+        update: &SignedRefUpdate,
+        profile: TransportProfile,
+    ) -> Result<(), PortError> {
+        self.inner.broadcast_ref_update(update, profile).await
+    }
+}
+
+#[test]
+fn sync_repo_reaches_healthy_provider_past_64_candidates_and_reports_budget_exhaustion() {
+    let store = FakeStore::default();
+    let bootstrap_net = FakeNetwork::default();
+    let (repo_id, _doc, v1, owner, m1, _contrib) = init_two_of_three_repo(&store, &bootstrap_net);
+
+    let v2_payload = PolicyPayload {
+        version: 2,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: Some(v1.policy_hash().expect("v1 hash")),
+        council: v1.payload.council.clone(),
+        protected_branches: v1.payload.protected_branches.clone(),
+        policy_change_rule: v1.payload.policy_change_rule.clone(),
+    };
+    let v2_bytes = v2_payload.canonical_bytes().expect("v2 bytes");
+    let valid_v2 = SignedPolicyDocument {
+        signatures: vec![owner.sign_bytes(&v2_bytes), m1.sign_bytes(&v2_bytes)],
+        payload: v2_payload,
+    };
+
+    let mut forged_v2 = valid_v2.clone();
+    forged_v2.payload.prev_policy_hash = Some("ee".repeat(32));
+
+    let ref_payload = domain::refs_and_proposals::RefUpdatePayload {
+        repo_id: repo_id.clone(),
+        ref_name: "refs/heads/main".into(),
+        expected_previous_commit: None,
+        new_commit: commit("7b"),
+        policy_version: 2,
+    };
+    let ref_bytes = ref_payload.canonical_bytes().expect("ref bytes");
+    let valid_ref = SignedRefUpdate {
+        payload: ref_payload,
+        approvals: vec![owner.sign_bytes(&ref_bytes), m1.sign_bytes(&ref_bytes)],
+    };
+
+    let mut providers = Vec::new();
+    let mut latest_responses = HashMap::new();
+    let mut policy_responses = HashMap::new();
+    let mut ref_responses = HashMap::new();
+
+    for idx in 0..69usize {
+        let peer_id = format!("bad-peer-{idx}");
+        providers.push(ProviderRecord {
+            repo_id: repo_id.clone(),
+            peer_id: peer_id.clone(),
+            addresses: vec!["/ip4/127.0.0.1/tcp/4001".into()],
+        });
+        match idx % 3 {
+            0 => {
+                latest_responses.insert(peer_id, FakePeerResponse::Unreachable);
+            }
+            1 => {
+                latest_responses.insert(peer_id, FakePeerResponse::Timeout);
+            }
+            _ => {
+                latest_responses.insert(
+                    peer_id.clone(),
+                    FakePeerResponse::Found(Some(forged_v2.clone())),
+                );
+                policy_responses.insert((peer_id, 1), FakePeerResponse::Found(Some(v1.clone())));
+            }
+        }
+    }
+
+    let healthy_peer = "healthy-peer-70".to_string();
+    providers.push(ProviderRecord {
+        repo_id: repo_id.clone(),
+        peer_id: healthy_peer.clone(),
+        addresses: vec!["/ip4/127.0.0.1/tcp/4002".into()],
+    });
+    latest_responses.insert(healthy_peer.clone(), FakePeerResponse::Found(Some(valid_v2)));
+    policy_responses.insert((healthy_peer.clone(), 1), FakePeerResponse::Found(Some(v1)));
+    ref_responses.insert(
+        (healthy_peer, "refs/heads/main".into()),
+        FakePeerResponse::Found(Some(valid_ref)),
+    );
+
+    let full_net = BudgetedDiscoveryNetwork {
+        inner: MultiProviderFakeNetwork {
+            providers,
+            latest_responses,
+            policy_responses,
+            ref_responses,
+        },
+        budget_exhausted: false,
+        candidates_inspected: 70,
+    };
+
+    // 1. Explicit attempt budget shorter than provider list reports SyncBudgetExhausted without mutation.
+    let capped_sync = SyncService::new(
+        store.clone(),
+        store.clone(),
+        full_net.clone(),
+        full_net.clone(),
+    )
+    .with_max_provider_attempts(3);
+    assert_eq!(
+        block_on(capped_sync.sync_repo(&repo_id, TransportProfile::StandardP2p)),
+        Err(ApplicationError::SyncBudgetExhausted {
+            repo_id: repo_id.clone(),
+            attempted_providers: 3,
+            available_providers: 70,
+        })
+    );
+    assert_eq!(store.policy_count(&repo_id), 1);
+    assert_eq!(store.ref_tip(&repo_id, "refs/heads/main"), None);
+
+    // 2. Incomplete discovery with 0 valid providers reports DiscoveryBudgetExhausted (not NoProvidersFound).
+    let exhausted_empty_net = BudgetedDiscoveryNetwork {
+        inner: MultiProviderFakeNetwork {
+            providers: Vec::new(),
+            latest_responses: HashMap::new(),
+            policy_responses: HashMap::new(),
+            ref_responses: HashMap::new(),
+        },
+        budget_exhausted: true,
+        candidates_inspected: 5,
+    };
+    let exhausted_sync = SyncService::new(
+        store.clone(),
+        store.clone(),
+        exhausted_empty_net.clone(),
+        exhausted_empty_net,
+    );
+    assert_eq!(
+        block_on(exhausted_sync.sync_repo(&repo_id, TransportProfile::StandardP2p)),
+        Err(ApplicationError::DiscoveryBudgetExhausted {
+            repo_id: repo_id.clone(),
+            candidates_inspected: 5,
+        })
+    );
+    assert_eq!(store.policy_count(&repo_id), 1);
+    assert_eq!(store.ref_tip(&repo_id, "refs/heads/main"), None);
+
+    // 3. Incomplete discovery with only a malicious provider reports DiscoveryBudgetExhausted.
+    let mut mal_latest = HashMap::new();
+    mal_latest.insert(
+        "bad-peer-only".into(),
+        FakePeerResponse::Found(Some(forged_v2)),
+    );
+    let exhausted_mal_net = BudgetedDiscoveryNetwork {
+        inner: MultiProviderFakeNetwork {
+            providers: vec![ProviderRecord {
+                repo_id: repo_id.clone(),
+                peer_id: "bad-peer-only".into(),
+                addresses: vec!["/ip4/127.0.0.1/tcp/4003".into()],
+            }],
+            latest_responses: mal_latest,
+            policy_responses: HashMap::new(),
+            ref_responses: HashMap::new(),
+        },
+        budget_exhausted: true,
+        candidates_inspected: 8,
+    };
+    let exhausted_mal_sync = SyncService::new(
+        store.clone(),
+        store.clone(),
+        exhausted_mal_net.clone(),
+        exhausted_mal_net,
+    );
+    assert_eq!(
+        block_on(exhausted_mal_sync.sync_repo(&repo_id, TransportProfile::StandardP2p)),
+        Err(ApplicationError::DiscoveryBudgetExhausted {
+            repo_id: repo_id.clone(),
+            candidates_inspected: 8,
+        })
+    );
+    assert_eq!(store.policy_count(&repo_id), 1);
+
+    // 4. Default SyncService reaches the 70th (healthy) provider past the old hardcoded 64 limit.
+    let full_sync = SyncService::new(store.clone(), store.clone(), full_net.clone(), full_net);
+    let report = block_on(full_sync.sync_repo(&repo_id, TransportProfile::StandardP2p))
+        .expect("sync should reach provider #70");
+    assert_eq!(report.synced_policy_version, 2);
+    assert_eq!(report.policies_saved, 1);
+    assert_eq!(report.refs_updated, 1);
+    assert_eq!(store.policy_count(&repo_id), 2);
+    assert_eq!(
+        store.ref_tip(&repo_id, "refs/heads/main"),
+        Some(commit("7b"))
+    );
+}
+
+#[test]
+fn sync_repo_halts_on_valid_policy_fork_without_failover_or_partial_writes() {
+    let store = FakeStore::default();
+    let bootstrap_net = FakeNetwork::default();
+    let (repo_id, _doc, v1, owner, m1, _contrib) = init_two_of_three_repo(&store, &bootstrap_net);
+    let v1_hash = v1.policy_hash().expect("v1 hash");
+
+    // Local verified chain: v1 -> v2_local
+    let v2_local_payload = PolicyPayload {
+        version: 2,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: Some(v1_hash.clone()),
+        council: v1.payload.council.clone(),
+        protected_branches: v1.payload.protected_branches.clone(),
+        policy_change_rule: v1.payload.policy_change_rule.clone(),
+    };
+    let v2_local_bytes = v2_local_payload.canonical_bytes().expect("v2_local bytes");
+    let v2_local = SignedPolicyDocument {
+        signatures: vec![
+            owner.sign_bytes(&v2_local_bytes),
+            m1.sign_bytes(&v2_local_bytes),
+        ],
+        payload: v2_local_payload,
+    };
+    let v2_local_hash = v2_local.policy_hash().expect("v2_local hash");
+    block_on(store.save_policy(&v2_local)).expect("save v2_local");
+
+    // Valid council-signed fork at v2 (different quorum threshold, valid signatures)
+    let mut fork_branches = v1.payload.protected_branches.clone();
+    if let Some(rule) = fork_branches.get_mut("refs/heads/main") {
+        rule.min_approvals = 1;
+    }
+    let v2_fork_payload = PolicyPayload {
+        version: 2,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: Some(v1_hash),
+        council: v1.payload.council.clone(),
+        protected_branches: fork_branches,
+        policy_change_rule: v1.payload.policy_change_rule.clone(),
+    };
+    let v2_fork_bytes = v2_fork_payload.canonical_bytes().expect("v2_fork bytes");
+    let v2_fork = SignedPolicyDocument {
+        signatures: vec![
+            owner.sign_bytes(&v2_fork_bytes),
+            m1.sign_bytes(&v2_fork_bytes),
+        ],
+        payload: v2_fork_payload,
+    };
+
+    // Valid continuation v1 -> v2_local -> v3 + ref update on second provider
+    let v3_payload = PolicyPayload {
+        version: 3,
+        repo_id: repo_id.clone(),
+        prev_policy_hash: Some(v2_local_hash),
+        council: v1.payload.council.clone(),
+        protected_branches: v1.payload.protected_branches.clone(),
+        policy_change_rule: v1.payload.policy_change_rule.clone(),
+    };
+    let v3_bytes = v3_payload.canonical_bytes().expect("v3 bytes");
+    let v3 = SignedPolicyDocument {
+        signatures: vec![owner.sign_bytes(&v3_bytes), m1.sign_bytes(&v3_bytes)],
+        payload: v3_payload,
+    };
+    let ref_payload = domain::refs_and_proposals::RefUpdatePayload {
+        repo_id: repo_id.clone(),
+        ref_name: "refs/heads/main".into(),
+        expected_previous_commit: None,
+        new_commit: commit("9c"),
+        policy_version: 3,
+    };
+    let ref_bytes = ref_payload.canonical_bytes().expect("ref bytes");
+    let valid_ref = SignedRefUpdate {
+        payload: ref_payload,
+        approvals: vec![owner.sign_bytes(&ref_bytes), m1.sign_bytes(&ref_bytes)],
+    };
+
+    let mut latest_responses = HashMap::new();
+    latest_responses.insert("peer-fork".into(), FakePeerResponse::Found(Some(v2_fork)));
+    latest_responses.insert("peer-healthy".into(), FakePeerResponse::Found(Some(v3)));
+
+    let mut policy_responses = HashMap::new();
+    policy_responses.insert(("peer-fork".into(), 1), FakePeerResponse::Found(Some(v1.clone())));
+    policy_responses.insert(("peer-healthy".into(), 1), FakePeerResponse::Found(Some(v1)));
+    policy_responses.insert(
+        ("peer-healthy".into(), 2),
+        FakePeerResponse::Found(Some(v2_local)),
+    );
+
+    let mut ref_responses = HashMap::new();
+    ref_responses.insert(
+        ("peer-healthy".into(), "refs/heads/main".into()),
+        FakePeerResponse::Found(Some(valid_ref)),
+    );
+
+    let net = MultiProviderFakeNetwork {
+        providers: vec![
+            ProviderRecord {
+                repo_id: repo_id.clone(),
+                peer_id: "peer-fork".into(),
+                addresses: vec!["/ip4/127.0.0.1/tcp/4010".into()],
+            },
+            ProviderRecord {
+                repo_id: repo_id.clone(),
+                peer_id: "peer-healthy".into(),
+                addresses: vec!["/ip4/127.0.0.1/tcp/4011".into()],
+            },
+        ],
+        latest_responses,
+        policy_responses,
+        ref_responses,
+    };
+
+    let sync = SyncService::new(store.clone(), store.clone(), net.clone(), net);
+    assert!(matches!(
+        block_on(sync.sync_repo(&repo_id, TransportProfile::StandardP2p)),
+        Err(ApplicationError::Port(PortError::Conflict(_)))
+    ));
+    // Must not fail over to peer-healthy or mutate local state
+    assert_eq!(store.policy_count(&repo_id), 2);
+    assert_eq!(store.ref_tip(&repo_id, "refs/heads/main"), None);
 }

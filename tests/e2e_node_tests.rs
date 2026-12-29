@@ -2,11 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use adapter_p2p::dht::{
-    DhtProviderEntry, DhtProviderRecordSet, encode_provider_record_set,
-};
 use adapter_p2p::{
     GovernanceReadSource, InMemoryObjectSource, InboundGovernanceMessage, Libp2pNode,
     ObjectChunk, ObjectManifest, ObjectReadSource, ObjectStaging, P2pConfig, P2pLimits,
@@ -162,6 +159,7 @@ fn e2e_config() -> P2pConfig {
             dht_query_timeout: Duration::from_secs(2),
             idle_connection_timeout: Duration::from_secs(15),
             sync_budget: Duration::from_secs(5),
+            ..P2pTimeouts::default()
         },
         retry: RetryPolicy {
             max_attempts: 3,
@@ -1205,25 +1203,6 @@ async fn e2e_resilience_down_peer_timeout_corrupt_chain_and_healthy_peer_recover
         )
         .await;
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time")
-            .as_secs();
-        let publish_single_provider = |peer: &Libp2pNode, addrs: Vec<String>| {
-            let set = DhtProviderRecordSet {
-                schema_version: 1,
-                repo_id: repo_id.clone(),
-                providers: vec![DhtProviderEntry {
-                    repo_id: repo_id.clone(),
-                    peer_id: peer.local_peer_id().to_string(),
-                    addresses: addrs,
-                    published_at_unix_secs: now,
-                    ttl_secs: 3600,
-                }],
-            };
-            encode_provider_record_set(&set, &P2pLimits::default()).expect("encode")
-        };
-
         // 1. Down peer -> wait for observable disconnect, verify sync fails cleanly
         let down_dir = TempDirGuard::new("resilience-down");
         let down_store = SharedFsStore(Arc::new(FsStore::open(down_dir.path()).expect("open down")));
@@ -1239,11 +1218,10 @@ async fn e2e_resilience_down_peer_timeout_corrupt_chain_and_healthy_peer_recover
         .await;
         connect_pair(&local_node, &down_node).await;
         let down_peer_id = down_node.local_peer_id().to_string();
-        let down_addrs = down_node.listen_addrs().await.expect("down addrs");
-        local_node
-            .put_raw_dht_record(&repo_id, publish_single_provider(&down_node, down_addrs))
+        down_node
+            .announce_provider(&repo_id, TransportProfile::StandardP2p)
             .await
-            .expect("put down");
+            .expect("announce down");
         down_node.shutdown_and_wait().await;
         wait_until_disconnected(&local_node, &down_peer_id, Duration::from_secs(2)).await;
 
@@ -1275,11 +1253,10 @@ async fn e2e_resilience_down_peer_timeout_corrupt_chain_and_healthy_peer_recover
         let (slow_node, _rx_s) =
             start_node(e2e_config(), slow_gov, Arc::new(InMemoryObjectSource::new())).await;
         connect_pair(&local_node, &slow_node).await;
-        let slow_addrs = slow_node.listen_addrs().await.expect("slow addrs");
-        local_node
-            .put_raw_dht_record(&repo_id, publish_single_provider(&slow_node, slow_addrs))
+        slow_node
+            .announce_provider(&repo_id, TransportProfile::StandardP2p)
             .await
-            .expect("put slow");
+            .expect("announce slow");
 
         assert!(matches!(
             sync.sync_repo(&repo_id, TransportProfile::StandardP2p).await,
@@ -1312,14 +1289,10 @@ async fn e2e_resilience_down_peer_timeout_corrupt_chain_and_healthy_peer_recover
         )
         .await;
         connect_pair(&local_node, &corrupt_node).await;
-        let corrupt_addrs = corrupt_node.listen_addrs().await.expect("corrupt addrs");
-        local_node
-            .put_raw_dht_record(
-                &repo_id,
-                publish_single_provider(&corrupt_node, corrupt_addrs),
-            )
+        corrupt_node
+            .announce_provider(&repo_id, TransportProfile::StandardP2p)
             .await
-            .expect("put corrupt");
+            .expect("announce corrupt");
 
         assert!(
             sync.sync_repo(&repo_id, TransportProfile::StandardP2p)
@@ -1332,7 +1305,7 @@ async fn e2e_resilience_down_peer_timeout_corrupt_chain_and_healthy_peer_recover
         );
         corrupt_node.shutdown_and_wait().await;
 
-        // 4. Healthy peer recovery (with an empty peer listed first in DHT)
+        // 4. Healthy peer recovery (with an empty peer also announced in DHT)
         let empty_dir = TempDirGuard::new("resilience-empty");
         let empty_store =
             SharedFsStore(Arc::new(FsStore::open(empty_dir.path()).expect("open empty")));
@@ -1362,31 +1335,14 @@ async fn e2e_resilience_down_peer_timeout_corrupt_chain_and_healthy_peer_recover
         connect_pair(&local_node, &healthy_node).await;
         connect_pair(&empty_node, &healthy_node).await;
 
-        let multi_set = DhtProviderRecordSet {
-            schema_version: 1,
-            repo_id: repo_id.clone(),
-            providers: vec![
-                DhtProviderEntry {
-                    repo_id: repo_id.clone(),
-                    peer_id: empty_node.local_peer_id().to_string(),
-                    addresses: empty_node.listen_addrs().await.expect("empty addrs"),
-                    published_at_unix_secs: now,
-                    ttl_secs: 3600,
-                },
-                DhtProviderEntry {
-                    repo_id: repo_id.clone(),
-                    peer_id: healthy_node.local_peer_id().to_string(),
-                    addresses: healthy_node.listen_addrs().await.expect("healthy addrs"),
-                    published_at_unix_secs: now,
-                    ttl_secs: 3600,
-                },
-            ],
-        };
-        let raw = encode_provider_record_set(&multi_set, &P2pLimits::default()).expect("encode");
-        local_node
-            .put_raw_dht_record(&repo_id, raw)
+        empty_node
+            .announce_provider(&repo_id, TransportProfile::StandardP2p)
             .await
-            .expect("put multi");
+            .expect("announce empty");
+        healthy_node
+            .announce_provider(&repo_id, TransportProfile::StandardP2p)
+            .await
+            .expect("announce healthy");
 
         let report = sync
             .sync_repo(&repo_id, TransportProfile::StandardP2p)
@@ -1579,43 +1535,61 @@ async fn e2e_store_concurrency_fault_no_broadcast_orphan_recovery_limits_and_chu
             .expect("node B remains healthy after oversized frame");
         assert_eq!(after_frame_ok, Some(v1.clone()));
 
-        // Oversized DHT record over real Kademlia
+        // Oversized DHT record over real Kademlia is skipped without failing lookup
         let oversized_dht_repo = "aa".repeat(32);
         let oversized_dht = vec![b'{'; 600]; // > node_b's 512-byte limit
         node_a
-            .put_raw_dht_record(&oversized_dht_repo, oversized_dht)
+            .start_providing_raw(&oversized_dht_repo)
+            .await
+            .expect("start providing oversized");
+        node_a
+            .put_raw_provider_entry(&oversized_dht_repo, node_a.local_peer_id(), oversized_dht)
             .await
             .expect("put oversized dht");
-        assert!(matches!(
+        assert!(
             node_b
                 .find_providers(&oversized_dht_repo, TransportProfile::StandardP2p)
-                .await,
-            Err(PortError::Network(_))
-        ));
+                .await
+                .expect("oversized skipped")
+                .providers
+                .is_empty()
+        );
 
-        // Corrupt DHT record over real Kademlia
+        // Corrupt DHT record over real Kademlia is skipped without failing lookup
         let corrupt_dht_repo = "bb".repeat(32);
         node_a
-            .put_raw_dht_record(&corrupt_dht_repo, b"{corrupt".to_vec())
+            .start_providing_raw(&corrupt_dht_repo)
+            .await
+            .expect("start providing corrupt");
+        node_a
+            .put_raw_provider_entry(&corrupt_dht_repo, node_a.local_peer_id(), b"{corrupt".to_vec())
             .await
             .expect("put corrupt dht");
-        assert!(matches!(
+        assert!(
             node_b
                 .find_providers(&corrupt_dht_repo, TransportProfile::StandardP2p)
-                .await,
-            Err(PortError::Network(_))
-        ));
+                .await
+                .expect("corrupt skipped")
+                .providers
+                .is_empty()
+        );
 
-        // Valid DHT announce/find still succeeds after rejections
+        // Valid DHT announce/find still succeeds after rejections (no cooldown incrimination)
+        assert!(!node_b.is_peer_in_cooldown(node_a.local_peer_id()));
         node_a
             .announce_provider(&repo_id, TransportProfile::StandardP2p)
             .await
             .expect("valid announce after dht rejections");
-        let providers = node_b
+        let outcome = node_b
             .find_providers(&repo_id, TransportProfile::StandardP2p)
             .await
             .expect("valid find after dht rejections");
-        assert!(providers.iter().any(|p| p.peer_id == node_a.local_peer_id()));
+        assert!(
+            outcome
+                .providers
+                .iter()
+                .any(|p| p.peer_id == node_a.local_peer_id())
+        );
 
         let bad_manifest_dir = TempDirGuard::new("ops-bad-manifest");
         let (bad_obj_node, _rx_bad) = start_node(

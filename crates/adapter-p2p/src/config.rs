@@ -12,11 +12,21 @@ pub struct P2pLimits {
     pub max_object_bytes: u64,
     pub max_dht_record_bytes: usize,
     pub max_provider_records: usize,
+    pub max_provider_candidates_to_inspect: usize,
+    pub max_provider_verification_concurrency: usize,
     pub max_addresses_per_provider: usize,
     pub max_in_flight_chunks: usize,
     pub max_inbound_tasks_global: usize,
     pub max_inbound_tasks_per_peer: usize,
     pub max_dedup_entries: usize,
+    pub max_established_connections: u32,
+    pub max_established_per_peer: u32,
+    pub max_pending_incoming_connections: u32,
+    pub max_pending_outgoing_connections: u32,
+    pub max_concurrent_dht_queries: usize,
+    pub max_announced_repos: usize,
+    pub max_invalid_sig_cooldown_entries: usize,
+    pub dht_provider_candidate_channel_capacity: usize,
 }
 
 impl Default for P2pLimits {
@@ -30,11 +40,21 @@ impl Default for P2pLimits {
             max_object_bytes: 16 * 1024 * 1024,
             max_dht_record_bytes: 16 * 1024,
             max_provider_records: 64,
+            max_provider_candidates_to_inspect: 256,
+            max_provider_verification_concurrency: 4,
             max_addresses_per_provider: 16,
             max_in_flight_chunks: 4,
             max_inbound_tasks_global: 64,
             max_inbound_tasks_per_peer: 8,
             max_dedup_entries: 512,
+            max_established_connections: 64,
+            max_established_per_peer: 2,
+            max_pending_incoming_connections: 16,
+            max_pending_outgoing_connections: 16,
+            max_concurrent_dht_queries: 32,
+            max_announced_repos: 256,
+            max_invalid_sig_cooldown_entries: 512,
+            dht_provider_candidate_channel_capacity: 256,
         }
     }
 }
@@ -45,8 +65,12 @@ pub struct P2pTimeouts {
     pub dial_timeout: Duration,
     pub request_response_timeout: Duration,
     pub dht_query_timeout: Duration,
+    pub dht_discovery_budget: Duration,
+    pub dht_reannounce_interval: Duration,
     pub idle_connection_timeout: Duration,
     pub sync_budget: Duration,
+    pub invalid_sig_cooldown_base: Duration,
+    pub invalid_sig_cooldown_max: Duration,
 }
 
 impl Default for P2pTimeouts {
@@ -55,8 +79,12 @@ impl Default for P2pTimeouts {
             dial_timeout: Duration::from_secs(5),
             request_response_timeout: Duration::from_secs(5),
             dht_query_timeout: Duration::from_secs(5),
+            dht_discovery_budget: Duration::from_secs(10),
+            dht_reannounce_interval: Duration::from_secs(1800),
             idle_connection_timeout: Duration::from_secs(30),
             sync_budget: Duration::from_secs(30),
+            invalid_sig_cooldown_base: Duration::from_secs(5),
+            invalid_sig_cooldown_max: Duration::from_secs(300),
         }
     }
 }
@@ -155,6 +183,9 @@ impl P2pConfig {
         }
         if l.max_dht_record_bytes == 0
             || l.max_provider_records == 0
+            || l.max_provider_candidates_to_inspect < l.max_provider_records
+            || l.max_provider_verification_concurrency == 0
+            || l.max_provider_verification_concurrency > l.max_concurrent_dht_queries
             || l.max_addresses_per_provider == 0
         {
             return Err(PortError::InvalidInput(
@@ -172,12 +203,31 @@ impl P2pConfig {
             ));
         }
 
+        if l.max_established_connections == 0
+            || l.max_established_per_peer == 0
+            || l.max_established_per_peer > l.max_established_connections
+            || l.max_pending_incoming_connections == 0
+            || l.max_pending_outgoing_connections == 0
+            || l.max_concurrent_dht_queries == 0
+            || l.max_announced_repos == 0
+            || l.max_invalid_sig_cooldown_entries == 0
+            || l.dht_provider_candidate_channel_capacity == 0
+        {
+            return Err(PortError::InvalidInput(
+                "connection and DHT concurrency limits are invalid".into(),
+            ));
+        }
+
         let t = &self.timeouts;
         if t.dial_timeout.is_zero()
             || t.request_response_timeout.is_zero()
             || t.dht_query_timeout.is_zero()
+            || t.dht_discovery_budget.is_zero()
+            || t.dht_reannounce_interval.is_zero()
             || t.idle_connection_timeout.is_zero()
             || t.sync_budget.is_zero()
+            || t.invalid_sig_cooldown_base.is_zero()
+            || t.invalid_sig_cooldown_max < t.invalid_sig_cooldown_base
         {
             return Err(PortError::InvalidInput(
                 "timeouts must be greater than zero".into(),
@@ -193,9 +243,10 @@ impl P2pConfig {
             || self.max_dht_record_ttl_secs == 0
             || self.dht_record_ttl_secs > self.max_dht_record_ttl_secs
             || self.max_dht_clock_skew_secs > self.max_dht_record_ttl_secs
+            || t.dht_reannounce_interval >= Duration::from_secs(self.dht_record_ttl_secs)
         {
             return Err(PortError::InvalidInput(
-                "invalid DHT TTL or clock skew configuration".into(),
+                "invalid DHT TTL, reannounce interval, or clock skew configuration".into(),
             ));
         }
         if self.inbound_channel_capacity == 0 {

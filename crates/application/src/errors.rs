@@ -19,6 +19,19 @@ pub enum ApplicationError {
     #[error("no providers found for repository: {0}")]
     NoProvidersFound(String),
 
+    #[error("provider discovery budget exhausted for repository {repo_id} after inspecting {candidates_inspected} candidates")]
+    DiscoveryBudgetExhausted {
+        repo_id: String,
+        candidates_inspected: usize,
+    },
+
+    #[error("sync attempt budget exhausted for repository {repo_id} after trying {attempted_providers} of {available_providers} providers")]
+    SyncBudgetExhausted {
+        repo_id: String,
+        attempted_providers: usize,
+        available_providers: usize,
+    },
+
     #[error("remote peer {peer_id} is missing policy version {version} for repository {repo_id}")]
     RemotePolicyMissing {
         peer_id: String,

@@ -8,6 +8,7 @@ pub mod transfer;
 pub use config::{P2pConfig, P2pLimits, P2pTimeouts, RetryPolicy};
 pub use node::{
     GovernanceReadSource, InMemoryGovernanceSource, InboundGovernanceMessage, Libp2pNode,
+    P2pClock, ProviderEmitGate, SystemP2pClock,
 };
 pub use transfer::{
     InMemoryObjectSource, ObjectChunk, ObjectManifest, ObjectReadSource, ObjectStaging,

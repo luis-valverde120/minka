@@ -20,6 +20,15 @@ pub struct ProviderRecord {
     pub addresses: Vec<String>,
 }
 
+/// Resultado de descubrimiento que distingue ausencia de proveedores frente a búsqueda
+/// incompleta por agotamiento de presupuesto (candidatos, concurrencia o tiempo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderDiscoveryOutcome {
+    pub providers: Vec<ProviderRecord>,
+    pub budget_exhausted: bool,
+    pub candidates_inspected: usize,
+}
+
 /// Descubrimiento de proveedores en la red (por ejemplo, DHT solo para localización).
 #[async_trait]
 pub trait PeerDiscovery: Send + Sync {
@@ -33,7 +42,7 @@ pub trait PeerDiscovery: Send + Sync {
         &self,
         repo_id: &str,
         profile: TransportProfile,
-    ) -> Result<Vec<ProviderRecord>, PortError>;
+    ) -> Result<ProviderDiscoveryOutcome, PortError>;
 }
 
 /// Transporte P2P para consultar y difundir documentos que deben verificarse localmente en `domain`.
